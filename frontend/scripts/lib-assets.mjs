@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   copyFile,
   mkdir,
+  readFile,
   readdir,
   rm,
   stat,
@@ -33,12 +35,15 @@ const ASSET_DEFINITIONS = [
   },
 ]
 
-function pad2(value) {
-  return String(value).padStart(2, '0')
+function contentVersion(content) {
+  return createHash('sha256').update(content).digest('hex').slice(0, 16)
 }
 
-export function createLibAssetVersion(date = new Date()) {
-  return `${pad2(date.getFullYear() % 100)}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}`
+async function resolveVersions(libDir, override) {
+  const entries = await Promise.all(ASSET_DEFINITIONS.map(async ({ sourceName }) => [
+    sourceName, override || contentVersion(await readFile(path.join(libDir, sourceName))),
+  ]))
+  return Object.fromEntries(entries)
 }
 
 function escapeRegExp(value) {
@@ -47,13 +52,14 @@ function escapeRegExp(value) {
 
 function createGeneratedFileMatcher(sourceName) {
   const parsed = path.parse(sourceName)
-  return new RegExp(`^${escapeRegExp(parsed.name)}-\\d{6}${escapeRegExp(parsed.ext)}$`)
+  return new RegExp(`^${escapeRegExp(parsed.name)}-(?:\\d{6}|[a-f0-9]{16})${escapeRegExp(parsed.ext)}$`)
 }
 
-function createAssetMap(version) {
+function createAssetMap(versions) {
   const assets = {}
 
   for (const definition of ASSET_DEFINITIONS) {
+    const version = versions[definition.sourceName]
     assets[definition.property] = `/lib/${definition.generatedName(version)}`
     if (definition.preferenceValue) {
       assets.localFontPreferenceValue = definition.preferenceValue(version)
@@ -91,7 +97,7 @@ async function ensureSourceAssetsExist(libDir) {
   }
 }
 
-async function removeStaleGeneratedAssets(libDir, currentVersion) {
+async function removeStaleGeneratedAssets(libDir, versions) {
   const fileNames = await readdir(libDir)
 
   await Promise.all(
@@ -99,18 +105,18 @@ async function removeStaleGeneratedAssets(libDir, currentVersion) {
       fileNames
         .filter((fileName) => {
           const matcher = createGeneratedFileMatcher(definition.sourceName)
-          return matcher.test(fileName) && fileName !== definition.generatedName(currentVersion)
+          return matcher.test(fileName) && fileName !== definition.generatedName(versions[definition.sourceName])
         })
         .map((fileName) => rm(path.join(libDir, fileName), { force: true }))
     )
   )
 }
 
-async function writeGeneratedAssets(libDir, version) {
+async function writeGeneratedAssets(libDir, versions) {
   await Promise.all(
     ASSET_DEFINITIONS.map(async (definition) => {
       const sourcePath = path.join(libDir, definition.sourceName)
-      const generatedPath = path.join(libDir, definition.generatedName(version))
+      const generatedPath = path.join(libDir, definition.generatedName(versions[definition.sourceName]))
       await copyFile(sourcePath, generatedPath)
     })
   )
@@ -119,13 +125,15 @@ async function writeGeneratedAssets(libDir, version) {
 export async function syncVersionedLibAssets({
   libDir = DEFAULT_LIB_DIR,
   outputFile = DEFAULT_OUTPUT_FILE,
-  version = createLibAssetVersion(),
+  version: override,
 } = {}) {
   await ensureSourceAssetsExist(libDir)
-  await removeStaleGeneratedAssets(libDir, version)
-  await writeGeneratedAssets(libDir, version)
+  const versions = await resolveVersions(libDir, override)
+  const version = override || contentVersion(JSON.stringify(versions))
+  await writeGeneratedAssets(libDir, versions)
+  await removeStaleGeneratedAssets(libDir, versions)
 
-  const assets = createAssetMap(version)
+  const assets = createAssetMap(versions)
   await mkdir(path.dirname(outputFile), { recursive: true })
   await writeFile(outputFile, generateStaticAssetsModule({ version, assets }))
 
@@ -133,8 +141,7 @@ export async function syncVersionedLibAssets({
 }
 
 async function main() {
-  const version = process.env.LIB_ASSET_VERSION || createLibAssetVersion()
-  const result = await syncVersionedLibAssets({ version })
+  const result = await syncVersionedLibAssets({ version: process.env.LIB_ASSET_VERSION })
   console.log(`Generated versioned lib assets for ${result.version}`)
 }
 

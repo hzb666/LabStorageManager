@@ -25,8 +25,11 @@ function markWebFontsReady() {
   markFontState('ready')
 }
 
+const LEGACY_LOCAL_FONT = /^source-han-sans-cn-vf-\d{6}$/
+
 function shouldPreferLocalFont() {
-  return getPreferredFontSource() === LIB_ASSETS.localFontPreferenceValue
+  const preference = getPreferredFontSource()
+  return preference === LIB_ASSETS.localFontPreferenceValue || LEGACY_LOCAL_FONT.test(preference ?? '')
 }
 
 function rememberLocalFontPreference() {
