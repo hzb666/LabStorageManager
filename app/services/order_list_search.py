@@ -18,6 +18,7 @@ from app.services.search_matchers import (
     build_text_search_clause,
     collect_search_fields,
     combine_or_clauses,
+    is_all_search_field,
 )
 from app.services.sql_utils import normalize_search_term
 
@@ -62,6 +63,7 @@ def build_order_list_fts_state(
     allow_fts: bool,
     logger: logging.Logger,
     log_label: str,
+    unique_binds: bool = False,
 ) -> OrderListFTSState:
     use_fts = (
         allow_fts
@@ -73,18 +75,21 @@ def build_order_list_fts_state(
         return OrderListFTSState(fts_clause=None, fts_rowid_subquery=None)
     try:
         return OrderListFTSState(
-            fts_clause=build_order_fts_id_clause(
-                config.id_column,
-                fts_table=fts_table,
-                search_value=search_value,
-                search_field=search_field,
-                field_map=config.fts_field_map,
+            fts_clause=(
+                None if is_all_search_field(search_field) else build_order_fts_id_clause(
+                    config.id_column,
+                    fts_table=fts_table,
+                    search_value=search_value,
+                    search_field=search_field,
+                    field_map=config.fts_field_map,
+                )
             ),
             fts_rowid_subquery=build_order_fts_rowid_subquery(
                 fts_table=fts_table,
                 search_value=search_value,
                 search_field="all",
                 field_map=config.fts_field_map,
+                unique_binds=unique_binds,
             ),
         )
     except OrderFTSError:

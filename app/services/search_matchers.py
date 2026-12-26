@@ -22,6 +22,7 @@ PRECOMPUTED_LOWERCASE_FIELD_SUFFIXES = (
     "_initials",
 )
 
+ALL_SEARCH_FIELD = "all"
 SEARCH_MULTI_DELIMITER = "&&"
 SEGMENTED_SEARCH_SPLIT_RE = re.compile(r" +")
 SEGMENTED_SEARCH_MAX_TERMS = 8
@@ -56,10 +57,15 @@ def build_multi_search_log_meta(search: str | None, *, enabled: bool) -> dict[st
     }
 
 
+def is_all_search_field(field: str | None) -> bool:
+    return not field or field == ALL_SEARCH_FIELD
+
+
 def build_segmented_search_log_meta(
     terms: Sequence[str],
     *,
     enabled: bool,
+    same_field: bool = True,
 ) -> dict[str, Any]:
     if not enabled or len(terms) <= 1:
         return {}
@@ -68,7 +74,7 @@ def build_segmented_search_log_meta(
         "search_terms": list(terms),
         "search_terms_count": len(terms),
         "search_splitter": "ascii_space",
-        "same_field": True,
+        "same_field": same_field,
     }
 
 
@@ -126,7 +132,7 @@ def split_segmented_search_terms(
 ) -> list[str]:
     """Split ordinary ASCII-space segmented search terms.
 
-    ASCII space is query syntax for same-field AND. Other whitespace-like
+    ASCII space separates AND terms. The caller determines the field scope. Other whitespace-like
     characters stay inside terms so fuzzy normalization can treat them as
     formatting noise instead of query syntax.
     """
@@ -207,6 +213,17 @@ def _get_search_field_name(field: Any) -> str:
 def _is_precomputed_lowercase_field(field: Any) -> bool:
     field_name = _get_search_field_name(field)
     return field_name.endswith(PRECOMPUTED_LOWERCASE_FIELD_SUFFIXES)
+
+
+def sqlite_contains_literal_clause(field, value: str):
+    """Equivalent SQLite LIKE for a nonempty literal under the app's default collation.
+
+    A literal cannot match NULL or an empty string. SQLite LIKE already folds
+    ASCII case, so the ordinary contains path needs no lower/coalesce per row.
+    Precomputed columns retain the existing Python lowercase on the input.
+    """
+    term = value.lower() if _is_precomputed_lowercase_field(field) else value
+    return field.like(f"%{term}%")
 
 
 def build_text_search_clause(
@@ -413,6 +430,7 @@ def build_applicant_id_subquery(
     *,
     fuzzy: bool,
     match_mode: TextMatchMode = TextMatchMode.CONTAINS,
+    unique_binds: bool = False,
 ):
     """Build unified applicant-id subquery for order pages.
 
@@ -484,7 +502,7 @@ def build_applicant_id_subquery(
             f"full_name_pinyin_initials:{phrase}",
         ])
         match_expr = text("users_fts MATCH :users_match_query").bindparams(
-            bindparam("users_match_query", match_query)
+            bindparam("users_match_query", match_query, unique=unique_binds)
         )
         fts_subquery = select(text("rowid")).select_from(text("users_fts")).where(match_expr)
         return exact_subquery.union(fts_subquery)

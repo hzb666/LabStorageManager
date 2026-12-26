@@ -40,8 +40,11 @@ def _record_inline_failure(endpoint: str, error: sqlite3.OperationalError) -> No
 # ---------- 数据模型 ----------
 
 
-class InlineCompletionResponse(BaseModel):
+class InlineCandidate(BaseModel):
     completion: str | None = None
+
+
+class InlineCompletionResponse(InlineCandidate):
     suffix: str | None = None
     confidence: float = 0.0
     source: str | None = None
@@ -87,13 +90,26 @@ def update_preferences(
     return SearchPreferencesResponse(personalization_enabled=prefs.personalization_enabled)
 
 
-@router.get("/inline", response_model=InlineCompletionResponse)
+@router.get("/inline", response_model=InlineCompletionResponse | InlineCandidate)
 def get_inline_completion_endpoint(
     endpoint: str,
     q: str,
-    field: str = "all",
+    field: str = ALL_SEARCH_FIELD,
     current_user: User = Depends(get_current_user),  # noqa: B008
+    compact: bool = False,
 ):
+    result = _lookup_inline(endpoint, q, field, current_user)
+    if compact:
+        return InlineCandidate(completion=result.completion)
+    return result
+
+
+def _lookup_inline(
+    endpoint: str,
+    q: str,
+    field: str,
+    current_user: User,
+) -> InlineCompletionResponse:
     if settings.inventory_read_only and endpoint != "/inventory/":
         return InlineCompletionResponse()
     if endpoint not in TARGET_ENDPOINTS:
@@ -133,7 +149,7 @@ def submit_feedback(
 ):
     if body.endpoint not in TARGET_ENDPOINTS:
         return {"ok": True}
-    if body.field != ALL_SEARCH_FIELD:
+    if body.field != ALL_SEARCH_FIELD or " " in body.query:
         return {"ok": True}
 
     normalized = normalize_search_term(body.query.strip()).casefold()

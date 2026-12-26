@@ -1,5 +1,7 @@
 import json
+import unittest
 from dataclasses import dataclass
+from unittest.mock import patch
 
 from app.services import search_query_log_service as service
 from app.services.search_matchers import (
@@ -18,18 +20,20 @@ def _ready_log(
     query: str,
     filters_json: str = "{}",
     endpoint: str = "/inventory/",
+    skip_prediction: bool = False,
 ) -> service.ReadySearchLog:
     payload = service.SearchLogPayload(
         user_id=1,
         session_id=1,
         source="web",
         endpoint=endpoint,
-        query=query,
-        normalized_query=query.lower(),
+        query=query.strip(),
+        normalized_query=query.strip().lower(),
         filters_json=filters_json,
         sort_json=None,
         result_count=1,
         latency_ms=10,
+        skip_prediction=skip_prediction,
     )
     return service.ReadySearchLog(
         slot_key=f"slot:{query}",
@@ -61,6 +65,34 @@ def test_segmented_query_writes_search_log_but_not_query_memory(monkeypatch) -> 
     assert len(inserted_rows) == 1
     assert inserted_rows[0][4] == "三氟 磺酸钠"
     assert memory_rows == []
+
+
+class SearchMemoryTests(unittest.TestCase):
+    def test_trailing_space_search_is_audited_but_not_added_to_query_memory(self) -> None:
+        memory_rows = []
+        inserted_rows = []
+        with (
+            patch.object(service, "get_user_preferences", return_value=_Prefs()),
+            patch.object(
+                service,
+                "upsert_query_memory",
+                side_effect=lambda **kwargs: memory_rows.append(kwargs),
+            ),
+            patch.object(
+                service,
+                "insert_search_log_rows",
+                side_effect=lambda *, rows: inserted_rows.extend(rows),
+            ),
+            patch.object(service, "prune_query_memory_if_due", return_value=None),
+        ):
+            service._write_ready_batch([
+                _ready_log(query="乙醇 ", skip_prediction=True),
+                _ready_log(query="乙醇"),
+            ])
+
+        self.assertEqual([row[4] for row in inserted_rows], ["乙醇", "乙醇"])
+        self.assertEqual({row["query"] for row in memory_rows}, {"乙醇"})
+        self.assertEqual(len(memory_rows), 2)
 
 
 def test_multi_cas_query_still_records_split_terms_in_query_memory(monkeypatch) -> None:

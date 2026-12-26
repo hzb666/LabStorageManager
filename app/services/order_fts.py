@@ -78,6 +78,7 @@ def build_order_fts_rowid_subquery(
     search_value: str,
     search_field: str | None,
     field_map: Mapping[str, Sequence[str]],
+    unique_binds: bool = False,
 ):
     """Build `SELECT rowid FROM <fts_table> WHERE MATCH ...` subquery."""
     match_query = build_order_match_query(
@@ -87,6 +88,6 @@ def build_order_fts_rowid_subquery(
     )
     match_param_name = f"{fts_table}_match_query"
     match_expr = text(f"{fts_table} MATCH :{match_param_name}").bindparams(
-        bindparam(match_param_name, match_query)
+        bindparam(match_param_name, match_query, unique=unique_binds)
     )
     return select(text("rowid")).select_from(text(fts_table)).where(match_expr)

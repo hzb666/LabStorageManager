@@ -52,7 +52,11 @@ def build_inventory_match_query(
         raise InventoryFTSError("No inventory FTS target columns configured")
 
     phrase = _quote_fts_phrase(search_value)
-    return " OR ".join(f"{column}:{phrase}" for column in target_columns)
+    return _restrict_fts_columns(target_columns, phrase)
+
+
+def _restrict_fts_columns(columns: Sequence[str], phrase: str) -> str:
+    return "{" + " ".join(columns) + "} : " + phrase
 
 
 def apply_inventory_fts_filter(
@@ -76,6 +80,7 @@ def build_inventory_fts_rowid_subquery(
     search_value: str,
     search_field: str | None,
     field_map: Mapping[str, Sequence[str]],
+    unique_binds: bool = False,
 ):
     """Build `SELECT rowid FROM inventory_fts WHERE MATCH ...` subquery."""
     match_query = build_inventory_match_query(
@@ -84,8 +89,23 @@ def build_inventory_fts_rowid_subquery(
         field_map=field_map,
     )
 
+    return _match_rowids(match_query, unique_binds=unique_binds)
+
+
+def build_inventory_fts_terms_subquery(
+    terms: Sequence[str], *, field_map: Mapping[str, Sequence[str]],
+):
+    """Intersect independent phrases without forcing them into the same column."""
+    columns = _collect_target_columns(field_map, None)
+    if not columns or not terms:
+        raise InventoryFTSError("No inventory FTS columns or terms configured")
+    clauses = (_restrict_fts_columns(columns, _quote_fts_phrase(term)) for term in terms)
+    return _match_rowids(" AND ".join(f"({clause})" for clause in clauses), unique_binds=True)
+
+
+def _match_rowids(match_query: str, *, unique_binds: bool):
     match_expr = text("inventory_fts MATCH :match_query").bindparams(
-        bindparam("match_query", match_query)
+        bindparam("match_query", match_query, unique=unique_binds)
     )
     return (
         select(text("rowid"))

@@ -45,6 +45,7 @@ class SearchLogPayload:
     sort_json: str | None
     result_count: int
     latency_ms: int | None
+    skip_prediction: bool = False
 
 
 @dataclass(slots=True)
@@ -243,6 +244,7 @@ def buffer_search_log(
         sort_json=sort_json,
         result_count=result_count,
         latency_ms=latency_ms,
+        skip_prediction=bool(raw_query and " " in raw_query),
     )
     now_monotonic = time.monotonic()
     with _state_lock:
@@ -409,7 +411,7 @@ def _record_search_memory_from_batch(batch: list[ReadySearchLog]) -> None:
     seen: set[str] = set()
     for ready in batch:
         payload = ready.payload
-        if payload.endpoint not in TARGET_ENDPOINTS:
+        if payload.skip_prediction or payload.endpoint not in TARGET_ENDPOINTS:
             continue
         if not payload.normalized_query or len(payload.normalized_query) < 2:
             continue

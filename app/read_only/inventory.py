@@ -21,6 +21,7 @@ from app.services.search_matchers import (
     build_text_search_clause,
     combine_and_clauses,
     combine_or_clauses,
+    is_all_search_field,
     split_exact_cas_search_terms,
     split_segmented_search_terms,
 )
@@ -94,6 +95,15 @@ def _apply_search(statement, query: InventoryListQuery):
     search_value = normalize_search_term(raw_search) if query.fuzzy else raw_search
     terms = split_segmented_search_terms(raw_search, match_mode=query.match_mode)
     groups = _selected_field_groups(query.search_field)
+    if terms and is_all_search_field(query.search_field):
+        # Preserve the read-only whitelist: only the fields returned by this snapshot.
+        return statement.where(combine_and_clauses(
+            combine_or_clauses(
+                _text_clause(field, term, fuzzy=query.fuzzy, match_mode=query.match_mode)
+                for fields in groups for field in fields
+            )
+            for term in terms
+        ))
     if terms:
         group_clauses = []
         for fields in groups:

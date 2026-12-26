@@ -98,7 +98,11 @@ def get_reagent_order_status_times(
         return status_times
 
     logs = db.exec(
-        select(ReagentOrderOperationLog).where(
+        select(
+            ReagentOrderOperationLog.order_id,
+            ReagentOrderOperationLog.action,
+            ReagentOrderOperationLog.created_at,
+        ).where(
             ReagentOrderOperationLog.order_id.in_(order_ids),
             ReagentOrderOperationLog.action.in_(tuple(REAGENT_ACTION_TIME_FIELDS)),
         )
@@ -129,7 +133,11 @@ def get_consumable_order_status_times(
         return status_times
 
     logs = db.exec(
-        select(ConsumableOrderOperationLog).where(
+        select(
+            ConsumableOrderOperationLog.order_id,
+            ConsumableOrderOperationLog.action,
+            ConsumableOrderOperationLog.created_at,
+        ).where(
             ConsumableOrderOperationLog.order_id.in_(order_ids),
             ConsumableOrderOperationLog.action.in_(tuple(CONSUMABLE_ACTION_TIME_FIELDS)),
         )
