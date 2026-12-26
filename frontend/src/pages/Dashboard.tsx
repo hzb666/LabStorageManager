@@ -208,6 +208,7 @@ export function Dashboard() {
         onModeChange={handleDashboardModeChange}
       />
       <DashboardContent
+        key={userKey}
         activeTab={activeTab}
         adminSummary={adminSummary}
         adminWindowStats={adminWindowStats}

@@ -801,6 +801,7 @@ type ExpandablePanelItemsRenderer = (
 
 type DashboardSectionItemsFetcher = (
   params: Pick<PaginationParams, "skip" | "limit">,
+  signal: AbortSignal,
 ) => Promise<{ data: PaginatedResponse<AdminDashboardPanelItem> }>;
 
 type DashboardSectionDetailSource = Readonly<{
@@ -975,7 +976,7 @@ function ExpandableManagementPanelSection({
   const [detailPage, setDetailPage] = useState(1);
   const [detailPageSize, setDetailPageSize] = useState(BOARD_SECTION_DETAIL_PAGE_SIZE);
   const detailSkip = (detailPage - 1) * detailPageSize;
-  const detailQuery = useQuery({
+  const detailQuery = useQuery<PaginatedResponse<AdminDashboardPanelItem>>({
     queryKey: [
       ...DASHBOARD_SECTION_DETAIL_QUERY_KEY,
       ...(detailSource?.queryKey ?? []),
@@ -986,14 +987,14 @@ function ExpandableManagementPanelSection({
     staleTime: ADMIN_SUMMARY_STALE_TIME_MS,
     gcTime: ADMIN_SUMMARY_GC_TIME_MS,
     placeholderData: (previousData) => previousData,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!detailSource) {
         return { data: [], total: 0, skip: 0, limit: detailPageSize };
       }
       const response = await detailSource.fetchItems({
         skip: detailSkip,
         limit: detailPageSize,
-      });
+      }, signal);
       return response.data;
     },
   });
@@ -1069,16 +1070,16 @@ const BOARD_SECTION_DETAIL_SOURCES: Record<
 > = {
   [BOARD_SECTION_ACTIONS]: {
     queryKey: ["board", BOARD_SECTION_ACTIONS],
-    fetchItems: (params) => dashboardAPI.getBoardSectionItems(BOARD_SECTION_ACTIONS, params),
+    fetchItems: (params, signal) => dashboardAPI.getBoardSectionItems(BOARD_SECTION_ACTIONS, params, signal),
   },
   [BOARD_SECTION_ORDERS]: {
     queryKey: ["board", BOARD_SECTION_ORDERS],
-    fetchItems: (params) => dashboardAPI.getBoardSectionItems(BOARD_SECTION_ORDERS, params),
+    fetchItems: (params, signal) => dashboardAPI.getBoardSectionItems(BOARD_SECTION_ORDERS, params, signal),
   },
   [BOARD_SECTION_STOCK_ALERTS]: {
     queryKey: ["board", BOARD_SECTION_STOCK_ALERTS],
-    fetchItems: (params) =>
-      dashboardAPI.getBoardSectionItems(BOARD_SECTION_STOCK_ALERTS, params),
+    fetchItems: (params, signal) =>
+      dashboardAPI.getBoardSectionItems(BOARD_SECTION_STOCK_ALERTS, params, signal),
   },
 };
 
@@ -1088,21 +1089,21 @@ const ADMIN_SECTION_DETAIL_SOURCES: Record<
 > = {
   [ADMIN_SECTION_TODOS]: {
     queryKey: ["admin", ADMIN_SECTION_TODOS],
-    fetchItems: (params) => dashboardAPI.getAdminSectionItems(ADMIN_SECTION_TODOS, params),
+    fetchItems: (params, signal) => dashboardAPI.getAdminSectionItems(ADMIN_SECTION_TODOS, params, signal),
   },
   [ADMIN_SECTION_RISKS]: {
     queryKey: ["admin", ADMIN_SECTION_RISKS],
-    fetchItems: (params) => dashboardAPI.getAdminSectionItems(ADMIN_SECTION_RISKS, params),
+    fetchItems: (params, signal) => dashboardAPI.getAdminSectionItems(ADMIN_SECTION_RISKS, params, signal),
   },
   [ADMIN_SECTION_STOCK_ALERTS]: {
     queryKey: ["admin", ADMIN_SECTION_STOCK_ALERTS],
-    fetchItems: (params) =>
-      dashboardAPI.getAdminSectionItems(ADMIN_SECTION_STOCK_ALERTS, params),
+    fetchItems: (params, signal) =>
+      dashboardAPI.getAdminSectionItems(ADMIN_SECTION_STOCK_ALERTS, params, signal),
   },
   [ADMIN_SECTION_RECENT_ACTIONS]: {
     queryKey: ["admin", ADMIN_SECTION_RECENT_ACTIONS],
-    fetchItems: (params) =>
-      dashboardAPI.getAdminSectionItems(ADMIN_SECTION_RECENT_ACTIONS, params),
+    fetchItems: (params, signal) =>
+      dashboardAPI.getAdminSectionItems(ADMIN_SECTION_RECENT_ACTIONS, params, signal),
   },
 };
 

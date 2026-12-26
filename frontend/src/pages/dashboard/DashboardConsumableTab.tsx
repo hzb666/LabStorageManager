@@ -21,6 +21,8 @@ import {
 import { FilterTable } from "@/components/ui/FilterTable";
 import { consumableOrderAPI, ConsumableOrderStatus } from "@/api/client";
 import type { FilterAPI } from "@/hooks/useTableState";
+import type { DashboardRefresh } from "@/lib/dashboardRefresh";
+import { dashboardSnapshotReader } from "@/lib/dashboardSnapshot";
 import { UserRoles } from "@/lib/constants";
 import { defaultConsumableOrderValues, getConsumableOrderFormFields } from "@/lib/formConfigs";
 import {
@@ -49,6 +51,7 @@ import {
   DASHBOARD_CONSUMABLE_ADMIN_SEARCH_FIELDS,
   DASHBOARD_CONSUMABLE_SEARCH_FIELDS,
   buildLocalListData,
+  dashboardTabKey,
   findDashboardColumnIndex,
   flattenGroupedOrders,
   isApprovedOrderOverdue,
@@ -131,7 +134,7 @@ function useDashboardConsumableDialogController({
   currentUserId: number | undefined;
   currentUserRole: string | undefined;
   isAdmin: boolean;
-  refreshTables: () => Promise<void>;
+  refreshTables: DashboardRefresh;
 }>) {
   const [editingConsumable, setEditingConsumable] =
     useState<DashboardConsumableOrder | null>(null);
@@ -163,7 +166,7 @@ function useDashboardConsumableDialogController({
     if (!editingConsumable) return;
     if (!setIsSubmittingConsumable(true)) return;
     try {
-      await consumableOrderAPI.update(editingConsumable.id, {
+      const write = await consumableOrderAPI.update(editingConsumable.id, {
         name: formData.name,
         english_name: formData.english_name || "",
         specification: formData.specification || "",
@@ -173,7 +176,7 @@ function useDashboardConsumableDialogController({
         communication: formData.communication || "",
         notes: processNotes(formData.notes),
       });
-      await refreshAfterMutation(refreshTables);
+      await refreshAfterMutation(() => refreshTables(write));
       setEditingConsumable(null);
       toast.success(
         editingConsumable.status === ConsumableOrderStatus.REJECTED ||
@@ -204,8 +207,8 @@ function useDashboardConsumableDialogController({
     if (!editingConsumable || !setIsDeletingConsumable(true)) return;
 
     try {
-      await consumableOrderAPI.delete(editingConsumable.id);
-      await refreshAfterMutation(refreshTables);
+      const write = await consumableOrderAPI.delete(editingConsumable.id);
+      await refreshAfterMutation(() => refreshTables(write));
       setEditingConsumable(null);
       consumableForm.reset(defaultConsumableOrderValues);
       toast.success("耗材订单已删除");
@@ -335,11 +338,12 @@ function createConsumableDashboardAPI(
   currentUserId: number | undefined,
   managementMode: boolean,
 ): FilterAPI {
+  const read = dashboardSnapshotReader(
+    managementMode ? consumableOrderAPI.getAdminConsumableOrders : consumableOrderAPI.getMyConsumableOrders,
+  );
   return {
-    list: async (params) => {
-      const response = managementMode
-        ? await consumableOrderAPI.getAdminConsumableOrders()
-        : await consumableOrderAPI.getMyConsumableOrders();
+    list: async (params, options) => {
+      const response = await read(options?.signal);
       const grouped = (response.data?.data ?? {}) as Record<
         string,
         { orders: Record<string, unknown>[] }
@@ -371,7 +375,7 @@ function createConsumableColumns({
   currentUserRole: string | undefined;
   isAdmin: boolean;
   managementMode: boolean;
-  refreshTables: () => Promise<void>;
+  refreshTables: DashboardRefresh;
   onEdit: (item: DashboardConsumableOrder) => void;
 }>): ColumnDef<Record<string, unknown>, unknown>[] {
   const orderColumns = getConsumableOrderTableColumns() as ColumnDef<
@@ -430,8 +434,8 @@ function createConsumableColumns({
       showWhen: (currItem: DashboardConsumableOrder) =>
         currItem.status === ConsumableOrderStatus.APPROVED,
       onClick: async (currItem: DashboardConsumableOrder) => {
-        await consumableOrderAPI.complete(currItem.id);
-        await refreshAfterMutation(refreshTables);
+        const write = await consumableOrderAPI.complete(currItem.id);
+        await refreshAfterMutation(() => refreshTables(write));
         toast.success("已确认收货");
       },
     },
@@ -449,8 +453,8 @@ function createConsumableColumns({
       disableWhen: (currItem: DashboardConsumableOrder) =>
         !isApprovableOrderStatus(currItem.status),
       onClick: async (currItem: DashboardConsumableOrder) => {
-        await consumableOrderAPI.approve(currItem.id);
-        await refreshAfterMutation(refreshTables);
+        const write = await consumableOrderAPI.approve(currItem.id);
+        await refreshAfterMutation(() => refreshTables(write));
         toast.success("审批通过");
       },
     },
@@ -466,8 +470,8 @@ function createConsumableColumns({
       disableWhen: (currItem: DashboardConsumableOrder) =>
         !isRejectableOrderStatus(currItem.status),
       onClick: async (currItem: DashboardConsumableOrder) => {
-        await consumableOrderAPI.reject(currItem.id, "管理员驳回");
-        await refreshAfterMutation(refreshTables);
+        const write = await consumableOrderAPI.reject(currItem.id, "管理员驳回");
+        await refreshAfterMutation(() => refreshTables(write));
         toast.success("已驳回");
       },
     },
@@ -524,15 +528,11 @@ export function DashboardConsumableTab({
     shouldFocusError: false,
   });
 
-  const refreshTables = useCallback(async () => {
+  const refreshTables = useCallback<DashboardRefresh>(async (write) => {
+    const tabKey = dashboardTabKey("consumables", managementMode);
     await Promise.all([
-      queryClient.invalidateQueries({
-        queryKey: managementMode
-          ? ["dashboard", "admin", "consumables"]
-          : ["dashboard", "consumables"],
-      }, { throwOnError: true }),
       queryClient.invalidateQueries({ queryKey: ["consumable-orders"] }, { throwOnError: true }),
-      refreshDashboardAfterMutation(queryClient),
+      refreshDashboardAfterMutation(queryClient, tabKey, write),
     ]);
   }, [managementMode, queryClient]);
 
@@ -574,7 +574,7 @@ export function DashboardConsumableTab({
     <>
       <FilterTable
         api={consumableDashboardAPI}
-        queryKey={managementMode ? ["dashboard", "admin", "consumables"] : ["dashboard", "consumables"]}
+        queryKey={dashboardTabKey("consumables", managementMode, currentUser)}
         tableId={managementMode ? "dashboard-admin-consumable-orders" : "dashboard-consumable-orders"}
         mobileMinTableWidth={760}
         mobileColumnMinSizes={getDashboardConsumableMobileColumnMinSizes(managementMode)}
@@ -582,8 +582,8 @@ export function DashboardConsumableTab({
           room: "consumable_orders",
           eventTypes: CONSUMABLE_ORDER_SSE_EVENTS,
           onRefresh: refreshTables,
-          onSafePatch: () => {
-            requestDashboardCountsRefresh();
+          onSafePatch: (event) => {
+            requestDashboardCountsRefresh(event.change_id);
           },
           shouldHandleEvent: (event, context) => {
             const payload = event.data as Record<string, unknown>;

@@ -6,10 +6,13 @@ import {
   ReagentOrderStatus,
 } from '@/api/client'
 import type { FilterOption } from '@/hooks/useTableState'
+import { refreshDashboardData, type DashboardChange, type DashboardWrite } from '@/lib/dashboardRefresh'
 import { clearDashboardActiveTab } from '@/lib/storage/appUiStorage'
 import {
   DEFAULT_SEARCH_MATCH_MODE,
   matchesSearchText,
+  normalizeSearchText,
+  splitSegmentedSearchTerms,
   type SearchMatchMode,
 } from '@/lib/searchMatchMode'
 import { isAtLeastDisplayNaturalDaysOld } from '@/lib/utils'
@@ -118,6 +121,12 @@ export type DashboardParams = {
 }
 
 export type DashboardTab = 'reagents' | 'consumables' | 'borrows' | 'stockin'
+
+/** 保留原失效前缀，但不让其他账号的本地分页数据成为本次查询的初始值。 */
+export function dashboardTabKey(tab: DashboardTab, management: boolean, user?: { id: number; role: string } | null) {
+  const prefix = management ? ['dashboard', 'admin', tab] : ['dashboard', tab]
+  return user ? [...prefix, `${user.id}-${user.role}`] : prefix
+}
 
 // ============================================================================
 // 常量
@@ -242,28 +251,25 @@ export const ADMIN_STOCKIN_SEARCH_FIELDS = [
 ]
 
 /** 广播仪表盘统计刷新信号。 */
-export function requestDashboardCountsRefresh(): void {
-  if (typeof window === 'undefined') {
-    return
-  }
-  window.dispatchEvent(new Event(DASHBOARD_COUNTS_REFRESH_EVENT))
+export function requestDashboardCountsRefresh(change?: DashboardChange): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(DASHBOARD_COUNTS_REFRESH_EVENT, { detail: change }))
 }
 
-/** 业务写操作后统一刷新 dashboard 快照和本地统计事件。 */
-export async function refreshDashboardAfterMutation(queryClient: QueryClient): Promise<void> {
-  await queryClient.invalidateQueries({ queryKey: ['dashboard'] })
-  requestDashboardCountsRefresh()
+/** 当前 Tab 单独传播刷新错误，其他仪表盘查询保持原有的后台刷新策略。 */
+export function refreshDashboardAfterMutation(
+  queryClient: QueryClient, tabKey?: readonly string[], write?: DashboardWrite,
+): Promise<void> {
+  return refreshDashboardData(queryClient, requestDashboardCountsRefresh, tabKey, write)
 }
 
 /** 订阅仪表盘统计刷新信号。 */
-export function subscribeDashboardCountsRefresh(listener: () => void): () => void {
-  if (typeof window === 'undefined') {
-    return () => {}
-  }
-
-  window.addEventListener(DASHBOARD_COUNTS_REFRESH_EVENT, listener)
+export function subscribeDashboardCountsRefresh(listener: (change?: DashboardChange) => void): () => void {
+  if (typeof window === 'undefined') return () => {}
+  const handle = (event: Event) => listener((event as CustomEvent<DashboardChange>).detail)
+  window.addEventListener(DASHBOARD_COUNTS_REFRESH_EVENT, handle)
   return () => {
-    window.removeEventListener(DASHBOARD_COUNTS_REFRESH_EVENT, listener)
+    window.removeEventListener(DASHBOARD_COUNTS_REFRESH_EVENT, handle)
   }
 }
 
@@ -326,6 +332,27 @@ function sortLocally<T extends Record<string, unknown>>(
   })
 }
 
+const ALL_SEARCH_FIELD = 'all'
+
+function compileCrossFieldMatch(fields: string[], terms: string[], fuzzy?: boolean) {
+  // 每个字段只规范化一次；复用当前行的工作区，命中全部词即停止读取后续列。
+  const matches = new Uint8Array(terms.length)
+  return (row: Record<string, unknown>) => {
+    matches.fill(0)
+    let remaining = terms.length
+    for (const field of fields) {
+      const value = normalizeSearchText(row[field], fuzzy)
+      for (let index = 0; index < terms.length; index++) {
+        if (matches[index] || !value.includes(terms[index])) continue
+        matches[index] = 1
+        remaining -= 1
+        if (!remaining) return true
+      }
+    }
+    return false
+  }
+}
+
 export function buildLocalListData<T extends Record<string, unknown>>(
   rows: T[],
   params: DashboardParams,
@@ -350,10 +377,16 @@ export function buildLocalListData<T extends Record<string, unknown>>(
   }
 
   if (search) {
-    filtered = filtered.filter((row) => {
-      const fields = search_field && search_field !== 'all' ? [search_field] : defaultSearchFields
-      return fields.some((field) => matchesSearchText(row[field], search, match_mode, fuzzy))
-    })
+    const allFields = !search_field || search_field === ALL_SEARCH_FIELD
+    const fields = allFields ? defaultSearchFields : [search_field]
+    const terms = allFields && match_mode === DEFAULT_SEARCH_MATCH_MODE
+      ? splitSegmentedSearchTerms(search).map(term => normalizeSearchText(term, fuzzy))
+      : []
+    if (terms.length) {
+      filtered = filtered.filter(compileCrossFieldMatch(fields, terms, fuzzy))
+    } else {
+      filtered = filtered.filter(row => fields.some(field => matchesSearchText(row[field], search, match_mode, fuzzy)))
+    }
   }
 
   filtered = sortLocally(filtered, sort_by, sort_order)

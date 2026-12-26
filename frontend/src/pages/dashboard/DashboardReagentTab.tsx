@@ -29,6 +29,8 @@ import {
   type ReagentWorkflowEditPayload,
 } from "@/api/client";
 import type { FilterAPI } from "@/hooks/useTableState";
+import type { DashboardRefresh } from "@/lib/dashboardRefresh";
+import { dashboardSnapshotReader } from "@/lib/dashboardSnapshot";
 import { UserRoles } from "@/lib/constants";
 import { defaultConfirmArrivalValues, defaultCommonPublicArrivalValues, defaultReagentOrderValues, getCommonPublicArrivalFormFields, getConfirmArrivalFormFields, getReagentOrderFormFields } from "@/lib/formConfigs";
 import {
@@ -68,6 +70,7 @@ import {
   DASHBOARD_REAGENT_SEARCH_FIELDS,
   REAGENT_STATUS_OPTIONS,
   buildLocalListData,
+  dashboardTabKey,
   findDashboardColumnIndex,
   flattenGroupedOrders,
   isApprovedOrderOverdue,
@@ -165,7 +168,7 @@ function useReagentEditDialog({
   currentUserId: number | undefined;
   currentUserRole: string | undefined;
   isAdmin: boolean;
-  refreshTables: () => Promise<void>;
+  refreshTables: DashboardRefresh;
 }>) {
   const [editingReagent, setEditingReagent] =
     useState<DashboardReagentOrder | null>(null);
@@ -226,7 +229,7 @@ function useReagentEditDialog({
     if (!setIsSubmittingReagent(true)) return;
     try {
       const isCommonPublic = formData.order_reason === ReagentOrderReason.COMMON_PUBLIC;
-      await reagentOrderAPI.update(editingReagent.id, {
+      const write = await reagentOrderAPI.update(editingReagent.id, {
         name: formData.name,
         english_name: formData.english_name || "",
         alias: formData.alias || "",
@@ -240,7 +243,7 @@ function useReagentEditDialog({
         is_hazardous: isCommonPublic ? false : formData.is_hazardous,
         notes: processNotes(formData.notes),
       });
-      await refreshAfterMutation(refreshTables);
+      await refreshAfterMutation(() => refreshTables(write));
       setEditingReagent(null);
       toast.success(
         editingReagent.status === ReagentOrderStatus.REJECTED ||
@@ -263,8 +266,8 @@ function useReagentEditDialog({
     if (!editingReagent || !setIsDeletingReagent(true)) return;
 
     try {
-      await reagentOrderAPI.delete(editingReagent.id);
-      await refreshAfterMutation(refreshTables);
+      const write = await reagentOrderAPI.delete(editingReagent.id);
+      await refreshAfterMutation(() => refreshTables(write));
       setEditingReagent(null);
       reagentForm.reset(defaultReagentOrderValues);
       toast.success("试剂订单已删除");
@@ -439,7 +442,7 @@ function useReagentWorkflowSubmitHandlers({
   commonPublicArrivalForm: ReturnType<typeof useForm<CommonPublicArrivalFormInputData, unknown, CommonPublicArrivalFormData>>;
   setIsSubmittingStockin: SubmissionSetter;
   resetStockinDialog: () => void;
-  refreshTables: () => Promise<void>;
+  refreshTables: DashboardRefresh;
 }>) {
   const submitArrival = arrivalForm.handleSubmit(async (formData) => {
     if (!stockinTarget) return;
@@ -452,11 +455,11 @@ function useReagentWorkflowSubmitHandlers({
 
     if (!setIsSubmittingStockin(true)) return;
     try {
-      await reagentOrderAPI.confirmArrival(
+      const write = await reagentOrderAPI.confirmArrival(
         stockinTarget.id,
         buildConfirmArrivalPayload(formData),
       );
-      await finishWorkflowSubmit(resetStockinDialog, refreshTables, "确认到货成功");
+      await finishWorkflowSubmit(resetStockinDialog, () => refreshTables(write), "确认到货成功");
     } catch (err) {
       const detail = extractApiErrorDetail(err);
       if (applyFormValidationErrors<ConfirmArrivalFormData>(detail, arrivalForm.setError)) {
@@ -474,11 +477,11 @@ function useReagentWorkflowSubmitHandlers({
 
       if (!setIsSubmittingStockin(true)) return;
       try {
-        await reagentOrderAPI.confirmArrival(
+        const write = await reagentOrderAPI.confirmArrival(
           stockinTarget.id,
           buildCommonPublicArrivalPayload(formData),
         );
-        await finishWorkflowSubmit(resetStockinDialog, refreshTables, "确认到货成功");
+        await finishWorkflowSubmit(resetStockinDialog, () => refreshTables(write), "确认到货成功");
       } catch (err) {
         const detail = extractApiErrorDetail(err);
         if (
@@ -499,7 +502,7 @@ function useReagentWorkflowSubmitHandlers({
   return { submitArrival, submitCommonPublicArrival };
 }
 
-function useReagentStockinDialog(refreshTables: () => Promise<void>) {
+function useReagentStockinDialog(refreshTables: DashboardRefresh) {
   const [stockinTarget, setStockinTarget] =
     useState<DashboardReagentOrder | null>(null);
   const [stockinMode, setStockinMode] = useState<StockinMode>("arrival");
@@ -815,11 +818,12 @@ function createReagentDashboardAPI(
   currentUserId: number | undefined,
   managementMode: boolean,
 ): FilterAPI {
+  const read = dashboardSnapshotReader(
+    managementMode ? reagentOrderAPI.getAdminReagentOrders : reagentOrderAPI.getMyReagentOrders,
+  );
   return {
-    list: async (params) => {
-      const response = managementMode
-        ? await reagentOrderAPI.getAdminReagentOrders()
-        : await reagentOrderAPI.getMyReagentOrders();
+    list: async (params, options) => {
+      const response = await read(options?.signal);
       const grouped = (response.data?.data ?? {}) as Record<
         string,
         { orders: Record<string, unknown>[] }
@@ -863,7 +867,7 @@ function createReagentActions(
   ];
 }
 
-function createReagentApprovalActions(refreshTables: () => Promise<void>) {
+function createReagentApprovalActions(refreshTables: DashboardRefresh) {
   return [
     {
       id: "approve",
@@ -877,8 +881,8 @@ function createReagentApprovalActions(refreshTables: () => Promise<void>) {
       disableWhen: (currItem: DashboardReagentOrder) =>
         !isApprovableOrderStatus(currItem.status),
       onClick: async (currItem: DashboardReagentOrder) => {
-        await reagentOrderAPI.approve(currItem.id);
-        await refreshAfterMutation(refreshTables);
+        const write = await reagentOrderAPI.approve(currItem.id);
+        await refreshAfterMutation(() => refreshTables(write));
         toast.success("审批通过");
       },
       onError: (error: unknown) => toast.error(getApiErrorMessage(error, "审批失败")),
@@ -895,8 +899,8 @@ function createReagentApprovalActions(refreshTables: () => Promise<void>) {
       disableWhen: (currItem: DashboardReagentOrder) =>
         !isRejectableOrderStatus(currItem.status),
       onClick: async (currItem: DashboardReagentOrder) => {
-        await reagentOrderAPI.reject(currItem.id, "管理员驳回");
-        await refreshAfterMutation(refreshTables);
+        const write = await reagentOrderAPI.reject(currItem.id, "管理员驳回");
+        await refreshAfterMutation(() => refreshTables(write));
         toast.success("已驳回");
       },
       onError: (error: unknown) => toast.error(getApiErrorMessage(error, "驳回失败")),
@@ -919,7 +923,7 @@ function createReagentColumns({
   managementMode: boolean;
   onEdit: (item: DashboardReagentOrder) => void;
   openStockinDialog: (item: DashboardReagentOrder, mode: StockinMode) => void;
-  refreshTables: () => Promise<void>;
+  refreshTables: DashboardRefresh;
 }>): ColumnDef<Record<string, unknown>, unknown>[] {
   const orderColumns = getReagentOrderTableColumns() as ColumnDef<
     Record<string, unknown>,
@@ -1012,16 +1016,12 @@ export function DashboardReagentTab({
   const isAdmin = currentUser?.role === UserRoles.ADMIN;
   const queryClient = useQueryClient();
 
-  const refreshTables = useCallback(async () => {
+  const refreshTables = useCallback<DashboardRefresh>(async (write) => {
+    const tabKey = dashboardTabKey("reagents", managementMode);
     await Promise.all([
-      queryClient.invalidateQueries({
-        queryKey: managementMode
-          ? ["dashboard", "admin", "reagents"]
-          : ["dashboard", "reagents"],
-      }, { throwOnError: true }),
       queryClient.invalidateQueries({ queryKey: ["reagent-orders"] }, { throwOnError: true }),
       queryClient.invalidateQueries({ queryKey: ["inventory"] }, { throwOnError: true }),
-      refreshDashboardAfterMutation(queryClient),
+      refreshDashboardAfterMutation(queryClient, tabKey, write),
     ]);
   }, [managementMode, queryClient]);
 
@@ -1074,7 +1074,7 @@ export function DashboardReagentTab({
     <>
       <FilterTable
         api={reagentDashboardAPI}
-        queryKey={managementMode ? ["dashboard", "admin", "reagents"] : ["dashboard", "reagents"]}
+        queryKey={dashboardTabKey("reagents", managementMode, currentUser)}
         tableId={managementMode ? "dashboard-admin-reagent-orders" : "dashboard-reagent-orders"}
         mobileMinTableWidth={760}
         mobileColumnMinSizes={getDashboardReagentMobileColumnMinSizes(managementMode)}
@@ -1082,8 +1082,8 @@ export function DashboardReagentTab({
           room: "reagent_orders",
           eventTypes: REAGENT_ORDER_SSE_EVENTS,
           onRefresh: refreshTables,
-          onSafePatch: () => {
-            requestDashboardCountsRefresh();
+          onSafePatch: (event) => {
+            requestDashboardCountsRefresh(event.change_id);
           },
           shouldHandleEvent: (event, context) => {
             const payload = event.data as Record<string, unknown>;

@@ -34,8 +34,8 @@ function renderPlainTextCell(
   return <span className={className}>{safeString(text, fallback)}</span>
 }
 
-function renderHighlightedTextCell(
-  info: CellContext<TableRowData, unknown>,
+export function renderHighlightedTextCell<T>(
+  info: CellContext<T, unknown>,
   text: unknown = info.getValue(),
   { fallback = '', className }: { fallback?: string; className?: string } = {},
 ) {

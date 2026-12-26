@@ -10,7 +10,8 @@ import {
   type DashboardBoardSummary,
   type PersonalDashboardSummary,
 } from "@/api/client";
-import { useSSE } from "@/hooks/useSSE";
+import { useSSE, type SSEEventEnvelope } from "@/hooks/useSSE";
+import { PERSONAL_SUMMARY_QUERY_KEY, refreshDashboardQueries, type DashboardChange } from "@/lib/dashboardRefresh";
 import {
   getDashboardAlertBadgeClassName,
   type DashboardTab,
@@ -98,7 +99,7 @@ export const EMPTY_COUNTS: DashboardCounts = {
   stockinOverdueCount: 0,
 };
 
-const PERSONAL_SUMMARY_QUERY_KEY = ["dashboard", "personal", "summary"] as const;
+type RefreshToken = { change?: DashboardChange };
 const PERSONAL_SUMMARY_SSE_ROOMS = ["reagent_orders", "consumable_orders", "inventory"];
 const PERSONAL_SUMMARY_SSE_EVENTS = [
   ...REAGENT_ORDER_SSE_EVENTS,
@@ -144,8 +145,8 @@ function useModeAwareReconnect(
 
 function usePersonalSummarySSE(enabled: boolean, queryKey: readonly string[]) {
   const queryClient = useQueryClient();
-  const refreshSummary = useCallback(() => {
-    queryClient.invalidateQueries({ queryKey }).catch(() => {});
+  const refreshSummary = useCallback((event?: SSEEventEnvelope) => {
+    refreshDashboardQueries(queryClient, queryKey, event?.change_id).catch(() => {});
   }, [queryClient, queryKey]);
   const handleReconnect = useModeAwareReconnect(enabled, refreshSummary);
   const handlers = useMemo(
@@ -158,6 +159,7 @@ function usePersonalSummarySSE(enabled: boolean, queryKey: readonly string[]) {
 
   useSSE({
     rooms: PERSONAL_SUMMARY_SSE_ROOMS,
+    summaryOnly: true,
     handlers,
     autoConnect: enabled,
     onReconnect: handleReconnect,
@@ -168,7 +170,7 @@ function usePersonalSummarySSE(enabled: boolean, queryKey: readonly string[]) {
 // 个人模式只获取聚合快照；SSE 和跨组件刷新事件都失效同一 Query。
 export function useDashboardCounts(
   userKey: string,
-  refreshToken: number,
+  refreshToken: RefreshToken,
   queryEnabled: boolean,
 ): DashboardCountsState {
   const queryClient = useQueryClient();
@@ -196,7 +198,7 @@ export function useDashboardCounts(
     }
     previousRefreshTokenRef.current = refreshToken;
     if (queryEnabled) {
-      queryClient.invalidateQueries({ queryKey }).catch(() => {});
+      refreshDashboardQueries(queryClient, queryKey, refreshToken.change).catch(() => {});
     }
   }, [queryClient, queryEnabled, queryKey, refreshToken]);
 
@@ -207,13 +209,13 @@ export function useDashboardCounts(
 }
 
 // 子 Tab 的增删改不会自动刷新顶部统计，这里把跨组件刷新事件折叠成 `refreshToken`。
-export function useDashboardRefreshToken(): number {
-  const [refreshToken, setRefreshToken] = useState(0);
+export function useDashboardRefreshToken(): RefreshToken {
+  const [refreshToken, setRefreshToken] = useState<RefreshToken>({});
 
   useEffect(
     () =>
-      subscribeDashboardCountsRefresh(() => {
-        setRefreshToken((value) => value + 1);
+      subscribeDashboardCountsRefresh((change) => {
+        setRefreshToken({ change });
       }),
     [],
   );
@@ -528,17 +530,11 @@ function useDashboardSummarySSE(
   windowStatsQueryKey?: readonly string[],
 ) {
   const queryClient = useQueryClient();
-  const refreshSummary = useCallback(() => {
-    queryClient
-      .invalidateQueries({ queryKey: summaryQueryKey })
-      .catch(() => {});
-    queryClient
-      .invalidateQueries({ queryKey: DASHBOARD_SECTION_DETAIL_QUERY_KEY })
-      .catch(() => {});
-    if (windowStatsQueryKey) {
-      queryClient
-        .invalidateQueries({ queryKey: windowStatsQueryKey })
-        .catch(() => {});
+  const refreshSummary = useCallback((event?: SSEEventEnvelope) => {
+    const keys = [summaryQueryKey, DASHBOARD_SECTION_DETAIL_QUERY_KEY];
+    if (windowStatsQueryKey) keys.push(windowStatsQueryKey);
+    for (const key of keys) {
+      refreshDashboardQueries(queryClient, key, event?.change_id).catch(() => {});
     }
   }, [queryClient, summaryQueryKey, windowStatsQueryKey]);
   const handlers = useMemo(
@@ -552,6 +548,7 @@ function useDashboardSummarySSE(
 
   useSSE({
     rooms: ADMIN_SUMMARY_SSE_ROOMS,
+    summaryOnly: true,
     handlers,
     autoConnect: enabled,
     onReconnect: handleReconnect,

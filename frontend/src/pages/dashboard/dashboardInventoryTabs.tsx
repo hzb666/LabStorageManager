@@ -28,9 +28,12 @@ import { QuantityIndicator } from "@/components/ui/QuantityIndicator";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/RadioGroup";
 import { inventoryAPI, type StockInPayload } from "@/api/client";
 import type { FilterAPI } from "@/hooks/useTableState";
+import type { DashboardRefresh } from "@/lib/dashboardRefresh";
+import { dashboardSnapshotReader } from "@/lib/dashboardSnapshot";
 import { defaultReturnValues, defaultStockInValues, getReturnFormFields, getStockInFormFields } from "@/lib/formConfigs";
 import { getReagentBrandOptionsQueryOptions } from "@/lib/reagentBrandOptions";
 import { INVENTORY_SSE_EVENTS } from "@/lib/sseEvents";
+import { renderHighlightedTextCell } from "@/lib/tableConfigs";
 import { toast } from "@/lib/toast";
 import { formatDate, formatDateTime, processNotes, toText } from "@/lib/utils";
 import {
@@ -58,6 +61,7 @@ import {
   BORROW_SEARCH_FIELDS,
   DASHBOARD_EMPTY_STATUS_OPTIONS,
   buildLocalListData,
+  dashboardTabKey,
   isPendingStockinOverdue,
   refreshDashboardAfterMutation,
   type DashboardParams,
@@ -707,11 +711,10 @@ function getBorrowTableTitle(managementMode: boolean) {
 
 // 借用列表请求一次，再交给 `buildLocalListData` 做前端筛选和分页适配 `FilterTable`。
 function createBorrowDashboardAPI(managementMode: boolean): FilterAPI {
+  const read = dashboardSnapshotReader(managementMode ? inventoryAPI.getAdminBorrows : inventoryAPI.getMyBorrows)
   return {
-    list: async (params) => {
-      const response = managementMode
-        ? await inventoryAPI.getAdminBorrows()
-        : await inventoryAPI.getMyBorrows()
+    list: async (params, options) => {
+      const response = await read(options?.signal)
       const payload = response.data as BorrowDashboardResponse | undefined
       const rows = payload?.data ?? []
       const local = buildLocalListData(
@@ -757,7 +760,7 @@ function renderInventoryMoleculeCell<T extends MyBorrowItem | PendingStockinItem
       casNumber={info.row.original.cas_number}
       disabled={info.row.getIsExpanded()}
     >
-      <span>{toText(info.getValue())}</span>
+      {renderHighlightedTextCell(info, toText(info.getValue()))}
     </MoleculeHoverPreview>
   )
 }
@@ -804,7 +807,7 @@ function createBorrowColumns(
       ? [borrowColumnHelper.accessor('borrower_name', {
         header: '借用人',
         size: 100,
-        cell: (info) => info.getValue() || '-',
+        cell: (info) => renderHighlightedTextCell(info, info.getValue() || '-'),
       })]
       : []),
     borrowColumnHelper.display({
@@ -845,13 +848,11 @@ export function DashboardBorrowTab({
     shouldFocusError: false,
   })
 
-  const refreshTables = useCallback(async () => {
+  const refreshTables = useCallback<DashboardRefresh>(async (write) => {
+    const tabKey = dashboardTabKey('borrows', managementMode)
     await Promise.all([
-      queryClient.invalidateQueries({
-        queryKey: managementMode ? ['dashboard', 'admin', 'borrows'] : ['dashboard', 'borrows'],
-      }, { throwOnError: true }),
       queryClient.invalidateQueries({ queryKey: ['inventory'] }, { throwOnError: true }),
-      refreshDashboardAfterMutation(queryClient),
+      refreshDashboardAfterMutation(queryClient, tabKey, write),
     ])
   }, [managementMode, queryClient])
 
@@ -885,12 +886,12 @@ export function DashboardBorrowTab({
 
     if (!setIsSubmittingReturn(true)) return
     try {
-      await inventoryAPI.return(selectedBorrow.inventory_id, {
+      const write = await inventoryAPI.return(selectedBorrow.inventory_id, {
         remaining_quantity: result.finalQuantity,
         specification: result.specification,
         notes: result.notes,
       })
-      await refreshAfterMutation(refreshTables)
+      await refreshAfterMutation(() => refreshTables(write))
       setSelectedBorrow(null)
       returnForm.reset(defaultReturnValues)
       toast.success('归还成功')
@@ -919,12 +920,12 @@ export function DashboardBorrowTab({
 
     if (!setIsDeletingReturn(true)) return
     try {
-      await inventoryAPI.returnDelete(selectedBorrow.inventory_id, {
+      const write = await inventoryAPI.returnDelete(selectedBorrow.inventory_id, {
         remaining_quantity: 0,
         specification: result.specification,
         notes: result.notes,
       })
-      await refreshAfterMutation(refreshTables)
+      await refreshAfterMutation(() => refreshTables(write))
       setSelectedBorrow(null)
       returnForm.reset(defaultReturnValues)
       toast.success('删除成功')
@@ -975,7 +976,7 @@ export function DashboardBorrowTab({
     <>
       <FilterTable
         api={borrowDashboardAPI}
-        queryKey={managementMode ? ['dashboard', 'admin', 'borrows'] : ['dashboard', 'borrows']}
+        queryKey={dashboardTabKey('borrows', managementMode, currentUser)}
         tableId={managementMode ? 'dashboard-admin-borrows' : 'dashboard-borrows'}
         mobileMinTableWidth={760}
         realtime={borrowRealtime}
@@ -1026,11 +1027,12 @@ function PendingStockinExpandedRow({ item }: Readonly<{ item: PendingStockinItem
 
 // 待入库列表只请求一次接口，再包装成 `FilterTable` 需要的本地搜索和分页结构。
 function createPendingStockinDashboardAPI(managementMode: boolean): FilterAPI {
+  const read = dashboardSnapshotReader(
+    managementMode ? inventoryAPI.getAdminPendingStockin : inventoryAPI.getPendingStockin,
+  )
   return {
-    list: async (params) => {
-      const response = managementMode
-        ? await inventoryAPI.getAdminPendingStockin()
-        : await inventoryAPI.getPendingStockin()
+    list: async (params, options) => {
+      const response = await read(options?.signal)
       const rows = (response.data?.data ?? []) as PendingStockinItem[]
       const local = buildLocalListData(
         rows as unknown as Record<string, unknown>[],
@@ -1077,7 +1079,7 @@ function createStockinColumns(
       ? [pendingStockinColumnHelper.accessor('temporary_keeper_name', {
         header: '暂存人',
         size: 100,
-        cell: (info) => info.getValue() || '-',
+        cell: (info) => renderHighlightedTextCell(info, info.getValue() || '-'),
       })]
       : []),
     pendingStockinColumnHelper.accessor('stockin_time', {
@@ -1138,14 +1140,12 @@ export function DashboardStockinTab({
     shouldFocusError: false,
   })
 
-  const refreshTables = useCallback(async () => {
+  const refreshTables = useCallback<DashboardRefresh>(async (write) => {
+    const tabKey = dashboardTabKey('stockin', managementMode)
     await Promise.all([
-      queryClient.invalidateQueries({
-        queryKey: managementMode ? ['dashboard', 'admin', 'stockin'] : ['dashboard', 'stockin'],
-      }, { throwOnError: true }),
       queryClient.invalidateQueries({ queryKey: ['inventory'] }, { throwOnError: true }),
       queryClient.invalidateQueries({ queryKey: ['reagent-orders'] }, { throwOnError: true }),
-      refreshDashboardAfterMutation(queryClient),
+      refreshDashboardAfterMutation(queryClient, tabKey, write),
     ])
   }, [managementMode, queryClient])
 
@@ -1180,8 +1180,8 @@ export function DashboardStockinTab({
     if (!setStockinLoading(true)) return
     try {
       const payload = buildPendingStockinPayload(formData)
-      await inventoryAPI.completePendingStockin(selectedStockin.inventory_id, payload)
-      await refreshAfterMutation(refreshTables)
+      const write = await inventoryAPI.completePendingStockin(selectedStockin.inventory_id, payload)
+      await refreshAfterMutation(() => refreshTables(write))
       setSelectedStockin(null)
       stockinForm.reset(defaultStockInValues)
       toast.success('入库成功')
@@ -1214,8 +1214,8 @@ export function DashboardStockinTab({
   const handleDeleteStockin = useCallback(async () => {
     if (!selectedStockin || !setStockinDeleting(true)) return
     try {
-      await inventoryAPI.discardPendingStockin(selectedStockin.inventory_id, { remaining_quantity: 0 })
-      await refreshAfterMutation(refreshTables)
+      const write = await inventoryAPI.discardPendingStockin(selectedStockin.inventory_id, { remaining_quantity: 0 })
+      await refreshAfterMutation(() => refreshTables(write))
       setSelectedStockin(null)
       stockinForm.reset(defaultStockInValues)
       toast.success('已删除暂存记录')
@@ -1236,7 +1236,7 @@ export function DashboardStockinTab({
     <>
       <FilterTable
         api={pendingStockinDashboardAPI}
-        queryKey={managementMode ? ['dashboard', 'admin', 'stockin'] : ['dashboard', 'stockin']}
+        queryKey={dashboardTabKey('stockin', managementMode, currentUser)}
         tableId={managementMode ? 'dashboard-admin-stockin' : 'dashboard-stockin'}
         mobileMinTableWidth={760}
         realtime={{
