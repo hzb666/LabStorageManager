@@ -15,7 +15,8 @@ import { Button } from '@/components/ui/Button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/Card'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/Dialog'
 import StatusBadge from '@/components/ui/StatusBadge'
-import { sessionAPI, authAPI, userAdminAPI, type SessionInfo } from '@/api/client'
+import { sessionAPI, authAPI, type SessionInfo } from '@/api/client'
+import { openLogAccess } from '@/lib/listMetadata'
 import { formatDateTime } from '@/lib/utils'
 import { getDeviceId } from '@/lib/storage/appAuthMetaStorage'
 import { UserRoles, type User } from '@/lib/constants'
@@ -655,8 +656,8 @@ export default function DeviceManagement() {
 
   const { data: sessionData = [], isLoading } = useQuery({
     queryKey: ['sessions'],
-    queryFn: async () => {
-      const response = await sessionAPI.list()
+    queryFn: async ({ signal }) => {
+      const response = await sessionAPI.list({ signal })
       return response.data || []
     },
     placeholderData: keepPreviousData,
@@ -699,14 +700,14 @@ export default function DeviceManagement() {
 
     setLogsLoading(true)
     try {
-      const response = await userAdminAPI.generateLogsToken(userData.id)
-      navigate('/logs', { state: { logsToken: response.data.token, backPath: '/devices' } })
+      const logsToken = await openLogAccess(queryClient, userData.id)
+      navigate('/logs', { state: { logsToken, backPath: '/devices' } })
     } catch (error) {
       toast.error(getApiErrorMessage(error, '获取日志访问失败'))
     } finally {
       setLogsLoading(false)
     }
-  }, [canManageAccount, navigate, userData, setLogsLoading])
+  }, [canManageAccount, navigate, queryClient, userData, setLogsLoading])
 
   return (
     <div className="space-y-6">

@@ -17,8 +17,10 @@ interface UseInlineSearchCompletionOptions {
   minLength?: number
 }
 
+type InlineDisplay = Pick<InlineCompletionResponse, 'completion' | 'suffix'>
+
 interface UseInlineSearchCompletionResult {
-  completion: InlineCompletionResponse | null
+  completion: InlineDisplay | null
   hidden: boolean
   onAccept: () => string
   onDismiss: () => void
@@ -28,10 +30,10 @@ interface UseInlineSearchCompletionResult {
 const ALL_SEARCH_FIELD = 'all'
 
 function getCompletionForPrefix(
-  value: InlineCompletionResponse | null | undefined,
+  value: CachedCompletion['value'] | null | undefined,
   normalizedPrefix: string,
   prefixLength: number,
-): InlineCompletionResponse | null {
+): InlineDisplay | null {
   if (!value?.completion) {
     return null
   }
@@ -64,7 +66,9 @@ export function useInlineSearchCompletion({
   const hasSegmentSpace = value.includes(' ')
   const isActive = userId !== null && enabled && field === ALL_SEARCH_FIELD && !hasSegmentSpace
   const scope = createCompletionScope(userId, endpoint, field)
-  const candidate = getCachedCompletion(scope, normalizedPrefix) ?? validCompletion(completionState.entry, scope)
+  const candidate = isActive
+    ? getCachedCompletion(scope, normalizedPrefix) ?? validCompletion(completionState.entry, scope)
+    : null
   const completion = isActive && normalizedPrefix.length >= minLength
     ? getCompletionForPrefix(candidate?.value, normalizedPrefix, trimmed.length)
     : null
@@ -82,11 +86,7 @@ export function useInlineSearchCompletion({
 
     const controller = new AbortController()
     const timer = setTimeout(() => {
-      searchCompletionAPI.getInline({
-        endpoint,
-        field,
-        q: trimmed,
-      }, controller.signal)
+      searchCompletionAPI.getCandidate(endpoint, trimmed, controller.signal)
         .then((res) => {
           if (controller.signal.aborted || scope !== createCompletionScope(userId, endpoint, field)) return
           setCompletionState({ entry: cacheCompletion(scope, normalizedPrefix, res.data) })

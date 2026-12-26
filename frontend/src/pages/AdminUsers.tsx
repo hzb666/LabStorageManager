@@ -22,6 +22,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import { userAdminAPI } from '@/api/client'
 import { toast } from '@/lib/toast'
 import { getApiErrorMessage } from '@/lib/validationSchemas'
+import { openLogAccess, readAdminUserTotal } from '@/lib/listMetadata'
 import { useAuthStore } from '@/store/useStore'
 import {
   Users,
@@ -550,27 +551,13 @@ export function AdminUsersPage() {
   const [dialogState, setDialogState] = useDialogState<AdminUsersDialogMode>()
   const filters = useAdminUsersFilterState()
 
-  const { data: totalWithoutFilterData } = useQuery({
-    queryKey: ['adminUsers', 'count'],
-    queryFn: async () => {
-      // limit=0 只拿 total，用于筛选态下展示“当前/总计”而不重复请求整页数据。
-      const response = await userAdminAPI.list({ skip: 0, limit: 0 })
-      return response.data.total || 0
-    },
-    staleTime: 5 * 60 * 1000,
-  })
-
+  const pageKey = [
+    'adminUsers', filters.roleFilter, filters.statusFilter, filters.debouncedFilter,
+    filters.currentPage, filters.pageSize,
+  ]
   const { data: queryResult, isLoading, isPlaceholderData } = useQuery({
-    // 把分页与筛选条件全部纳入 queryKey，避免不同筛选态之间缓存串页。
-    queryKey: [
-      'adminUsers',
-      filters.roleFilter,
-      filters.statusFilter,
-      filters.debouncedFilter,
-      filters.currentPage,
-      filters.pageSize,
-    ],
-    queryFn: async () => {
+    queryKey: pageKey,
+    queryFn: async ({ signal }) => {
       const response = await userAdminAPI.list(
         buildUserListParams({
           currentPage: filters.currentPage,
@@ -578,14 +565,21 @@ export function AdminUsersPage() {
           roleFilter: filters.roleFilter,
           statusFilter: filters.statusFilter,
           debouncedFilter: filters.debouncedFilter,
-        })
+        }),
+        { signal }
       )
       return {
         data: response.data.data || [],
         total: response.data.total || 0,
+        totalWithoutFilter: response.data.total_without_filter,
       }
     },
     placeholderData: keepPreviousData,
+  })
+  const { data: totalWithoutFilterData } = useQuery({
+    queryKey: ['adminUsers', 'count'],
+    queryFn: ({ signal }) => readAdminUserTotal(queryClient, pageKey, signal),
+    staleTime: 5 * 60 * 1000,
   })
 
   const total = queryResult?.total || 0
@@ -607,12 +601,12 @@ export function AdminUsersPage() {
 
   const handleViewLogs = useCallback(async (user: User) => {
     try {
-      const response = await userAdminAPI.generateLogsToken(user.id)
-      navigate('/admin/logs', { state: { logsToken: response.data.token } })
+      const logsToken = await openLogAccess(queryClient, user.id)
+      navigate('/admin/logs', { state: { logsToken } })
     } catch (error) {
       toast.error(getApiErrorMessage(error, '获取日志访问失败'))
     }
-  }, [navigate])
+  }, [navigate, queryClient])
 
   const columns = useMemo(() => {
     const actionColumn = columnHelper.display({

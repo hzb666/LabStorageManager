@@ -16,6 +16,7 @@ import {
 } from '@/lib/storage/appTableStorage'
 import {
   DEFAULT_SEARCH_MATCH_MODE,
+  preserveSearchInputSpacing,
   type SearchMatchMode,
 } from '@/lib/searchMatchMode'
 import {
@@ -31,7 +32,7 @@ export interface ListResponseData {
 export interface FilterAPI {
   list: (
     params: Record<string, unknown>,
-    options?: { searchIntent?: 'user' | 'background' },
+    options?: { searchIntent?: 'user' | 'background'; signal?: AbortSignal },
   ) => Promise<{ data: ListResponseData }>
 }
 
@@ -504,6 +505,7 @@ function useTableQueryData(args: {
   extraParams: Record<string, unknown>
   defaultStatus: string
   filters: TableQueryFilters
+  searchInput: string
   pendingUserSearchRef: RefObject<boolean>
 }): TableQueryState {
   const {
@@ -513,11 +515,13 @@ function useTableQueryData(args: {
     extraParams,
     defaultStatus,
     filters,
+    searchInput,
     pendingUserSearchRef,
   } = args
 
   const queryFn = useCallback(
-    async ({ pageParam = 0 }: { pageParam?: number }) => {
+    async (context: { pageParam: number; signal: AbortSignal }) => {
+      const { pageParam = 0 } = context
       const params = buildListParams({
         pageParam,
         pageSize,
@@ -525,12 +529,16 @@ function useTableQueryData(args: {
         defaultStatus,
         filters,
       })
+      const search = typeof params.search === 'string' ? params.search : undefined
+      params.search = preserveSearchInputSpacing(search, searchInput)
       const isUserSearch = pageParam === 0 && pendingUserSearchRef.current
       if (isUserSearch) {
         pendingUserSearchRef.current = false
       }
       const response = await api.list(params, {
         searchIntent: isUserSearch ? 'user' : 'background',
+        // TanStack 以读取 signal 判定是否接管取消。未使用它的 POST 日志查询保持原行为。
+        get signal() { return context.signal },
       })
       return response.data
     },
@@ -540,6 +548,7 @@ function useTableQueryData(args: {
       extraParams,
       defaultStatus,
       filters,
+      searchInput,
       pendingUserSearchRef,
     ]
   )
@@ -648,6 +657,7 @@ export function useTableState(options: UseTableStateOptions): UseTableStateRetur
     extraParams,
     defaultStatus,
     filters: queryFilters,
+    searchInput: filterState.searchInput,
     pendingUserSearchRef: filterState.pendingUserSearchRef,
   })
   const baseQueryKey = useMemo(

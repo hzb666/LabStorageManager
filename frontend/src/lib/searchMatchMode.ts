@@ -54,6 +54,10 @@ export function splitAndSearchTerms(keyword: string): string[] {
     .filter(Boolean)
 }
 
+export function preserveSearchInputSpacing(search: string | undefined, input: string): string | undefined {
+  return search && input.includes(' ') && !search.includes(' ') ? `${search} ` : search
+}
+
 export function splitSegmentedSearchTerms(keyword: string): string[] {
   const trimmedKeyword = keyword.trim()
   if (!trimmedKeyword.includes(' ') || trimmedKeyword.includes('&&')) {
@@ -61,14 +65,13 @@ export function splitSegmentedSearchTerms(keyword: string): string[] {
   }
 
   const terms: string[] = []
-  const normalizedTerms = new Set<string>()
+  const seenTerms = new Set<string>()
   for (const term of trimmedKeyword.split(/ +/)) {
-    const normalizedTerm = term.toLowerCase()
-    if (!term || normalizedTerms.has(normalizedTerm)) {
+    if (!term || seenTerms.has(term)) {
       continue
     }
     terms.push(term)
-    normalizedTerms.add(normalizedTerm)
+    seenTerms.add(term)
   }
 
   return terms.length > 1 && terms.length <= SEGMENTED_SEARCH_MAX_TERMS ? terms : []

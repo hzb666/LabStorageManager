@@ -35,6 +35,7 @@ import { cn } from '@/lib/utils'
 
 // 单文件大小上限为 `2 MB`，超限时 toast 会展示当前文件的 MB 大小。
 const MAX_FILE_SIZE = 2 * 1024 * 1024
+const IMPORT_DETAIL_LIMIT = 50
 
 // `.csv /.xlsx /.xls` 是上传白名单，拖拽校验和 `input accept` 共用这组扩展名。
 const IMPORT_FILE_EXTENSIONS = ['.csv', '.xlsx', '.xls']
@@ -276,8 +277,10 @@ function ImportFileDropzone({
 
 function ImportPreviewTable({
   previewItems,
+  total,
 }: Readonly<{
   previewItems: ImportPreviewItem[]
+  total: number
 }>) {
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-lg border border-border">
@@ -297,7 +300,7 @@ function ImportPreviewTable({
             </tr>
           </thead>
           <tbody className="block min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable] [&_td]:min-w-0 [&_td]:wrap-anywhere">
-            {previewItems.slice(0, 50).map((item) => (
+            {previewItems.slice(0, IMPORT_DETAIL_LIMIT).map((item) => (
               <tr key={`${item.row}-${item.cas_number}-${item.name}`} className={cn(PREVIEW_ROW_CLASS_NAME, 'border-t border-border')}>
                 <td className="px-4 py-2 text-sm">{item.row}</td>
                 <td className="px-4 py-2 text-sm">{item.cas_number}</td>
@@ -311,9 +314,9 @@ function ImportPreviewTable({
             ))}
           </tbody>
         </table>
-        {previewItems.length > 50 && (
+        {total > IMPORT_DETAIL_LIMIT && (
           <div className="shrink-0 px-4 py-2 text-center text-sm text-muted-foreground bg-muted/30">
-            ... 还有 {previewItems.length - 50} 条待入库记录
+            ... 还有 {total - IMPORT_DETAIL_LIMIT} 条待入库记录
           </div>
         )}
         </div>
@@ -324,8 +327,10 @@ function ImportPreviewTable({
 
 function ImportErrorPanel({
   errors,
+  total,
 }: Readonly<{
   errors: { row: number; error: string }[]
+  total: number
 }>) {
   return (
     <div className="border border-destructive rounded-lg overflow-hidden">
@@ -341,7 +346,7 @@ function ImportErrorPanel({
             </tr>
           </thead>
           <tbody>
-            {errors.slice(0, 50).map((errorItem) => (
+            {errors.slice(0, IMPORT_DETAIL_LIMIT).map((errorItem) => (
               <tr key={errorItem.row} className="border-t border-border">
                 <td className="px-4 py-2 text-sm">{errorItem.row}</td>
                 <td className="px-4 py-2 text-destructive text-sm">
@@ -351,9 +356,9 @@ function ImportErrorPanel({
             ))}
           </tbody>
         </table>
-        {errors.length > 50 && (
+        {total > IMPORT_DETAIL_LIMIT && (
           <div className="px-4 py-2 text-center text-sm text-muted-foreground bg-muted/30">
-            ... 还有 {errors.length - 50} 条错误
+            ... 还有 {total - IMPORT_DETAIL_LIMIT} 条错误
           </div>
         )}
       </div>
@@ -413,11 +418,11 @@ function ImportResultPanel({
       </div>
 
       {resolvedStage === 'preview' && result.preview_items && result.preview_items.length > 0 && (
-        <ImportPreviewTable previewItems={result.preview_items} />
+        <ImportPreviewTable previewItems={result.preview_items} total={result.valid_rows} />
       )}
 
       {result.errors && result.errors.length > 0 && (
-        <ImportErrorPanel errors={result.errors} />
+        <ImportErrorPanel errors={result.errors} total={result.errors_count} />
       )}
 
     </div>
@@ -624,7 +629,7 @@ export function ImportPage() {
     setPreviewToken(null)
 
     try {
-      const response = await inventoryAPI.previewImportExcel(buildImportFormData(file))
+      const response = await inventoryAPI.previewImportExcel(buildImportFormData(file), IMPORT_DETAIL_LIMIT)
       setResult(response.data)
       setResultStage('preview')
       setPreviewToken(response.data.preview_token ?? null)
@@ -646,7 +651,7 @@ export function ImportPage() {
     setSubmittingStage('confirm')
 
     try {
-      const response = await inventoryAPI.confirmImportExcel(previewToken)
+      const response = await inventoryAPI.confirmImportExcel(previewToken, IMPORT_DETAIL_LIMIT)
       setResult(response.data)
       setResultStage('confirm')
       setPreviewToken(null)

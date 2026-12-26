@@ -2,7 +2,7 @@ import type { InlineCompletionResponse } from '@/api/client'
 
 export interface CachedCompletion {
   scope: string
-  value: InlineCompletionResponse
+  value: Pick<InlineCompletionResponse, 'completion'>
   expiresAt: number
 }
 
@@ -33,7 +33,7 @@ export function getCachedCompletion(scope: string, prefix: string): CachedComple
   return entry
 }
 
-export function cacheCompletion(scope: string, prefix: string, value: InlineCompletionResponse): CachedCompletion | null {
+export function cacheCompletion(scope: string, prefix: string, value: Pick<InlineCompletionResponse, 'completion'>): CachedCompletion | null {
   if (!value.completion || !scope.startsWith(`${generation}:`)) return null
   const key = JSON.stringify([scope, prefix])
   const entry = { scope, value, expiresAt: Date.now() + COMPLETION_CACHE_TTL_MS }

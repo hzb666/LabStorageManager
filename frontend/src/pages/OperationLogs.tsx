@@ -2,7 +2,7 @@
 import { useMemo, useCallback, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { createColumnHelper, type ColumnDef } from '@tanstack/react-table'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 
 // UI 组件
 import { Button } from '@/components/ui/Button'
@@ -16,7 +16,7 @@ import { ArrowLeft, FileText } from 'lucide-react'
 
 // API & 类型
 import { createLogsAPI, type LogItem } from '@/api/client'
-import { api } from '@/api/client'
+import { loadLogUser, logUserKey } from '@/lib/listMetadata'
 import { OperationLogExpandedRow } from '@/components/OperationLogExpandedRow'
 import {
   getLogTypeBadgeMeta,
@@ -125,24 +125,18 @@ export default function OperationLogsPage() {
 
   const token = useMemo(() => stateToken, [stateToken])
 
-  // 创建日志 API 实例
+  const queryClient = useQueryClient()
   const logsAPI = useMemo(() => {
     if (!token) return null
-    return createLogsAPI(token)
-  }, [token])
+    const key = logUserKey(token)
+    return createLogsAPI(token, user => queryClient.setQueryData(key, user))
+  }, [queryClient, token])
 
-  // 使用 useQuery 获取用户名（不阻止页面显示，加载完成后更新标题）
+  // 从签发结果取得标题，刷新或直接进入等没有内存交接的场景仍独立查询。
   const { data: userInfo } = useQuery({
-    queryKey: ['logs-user-info', token],
-    queryFn: async () => {
-      if (!token) return null
-      const response = await api.post<{ username: string; user_id: number; total: number }>('/admin/users/logs/query', {
-        token,
-        skip: 0,
-        limit: 0,
-      })
-      return response.data
-    },
+    queryKey: logUserKey(token),
+    queryFn: () => loadLogUser(token),
+    refetchOnMount: false,
     enabled: !!token,
   })
 

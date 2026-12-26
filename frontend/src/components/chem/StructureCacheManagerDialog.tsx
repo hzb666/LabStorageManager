@@ -743,25 +743,28 @@ function useStructureCacheListState(open: boolean, canManage: boolean) {
   const [loading, setLoading] = useState(open)
   const skip = useMemo(() => (page - 1) * pageSize, [page, pageSize])
 
-  const loadCaches = useCallback(async () => {
+  const loadCaches = useCallback(async (signal: AbortSignal) => {
     if (!open) return
     setLoading(true)
     try {
-      setResponse(await structureSearchAPI.listCaches({
+      const result = await structureSearchAPI.listCaches({
         status_filter: statusFilter,
         search: search || undefined,
         skip,
         limit: pageSize,
-      }))
+      }, signal)
+      if (!signal.aborted) setResponse(result)
     } catch (error) {
-      toast.error(getApiErrorMessage(error, '结构缓存读取失败'))
+      if (!signal.aborted) toast.error(getApiErrorMessage(error, '结构缓存读取失败'))
     } finally {
-      setLoading(false)
+      if (!signal.aborted) setLoading(false)
     }
   }, [open, pageSize, search, skip, statusFilter])
 
   useEffect(() => {
-    void loadCaches()
+    const controller = new AbortController()
+    void loadCaches(controller.signal)
+    return () => controller.abort()
   }, [loadCaches])
 
   const handleStatusFilterChange = useCallback((value: string) => {

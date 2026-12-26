@@ -790,8 +790,8 @@ function useAnnouncementListController({ onEdit, onDelete }: AnnouncementListCon
 
   const { data: announcements = [], isLoading } = useQuery({
     queryKey: ['announcements'],
-    queryFn: async () => {
-      const response = await announcementAPI.list()
+    queryFn: async ({ signal }) => {
+      const response = await announcementAPI.list(undefined, { signal })
       return response.data || []
     },
     placeholderData: keepPreviousData,

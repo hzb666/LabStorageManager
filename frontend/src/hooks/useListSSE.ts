@@ -10,9 +10,12 @@ import {
   DEFAULT_SEARCH_MATCH_MODE,
   matchesSearchText,
   splitAndSearchTerms,
+  splitSegmentedSearchTerms,
   type SearchMatchMode,
 } from '@/lib/searchMatchMode'
 import { useSSEStore } from '@/store/sseStore'
+
+const CROSS_FIELD_ROOMS = new Set(['inventory', 'reagent_orders', 'consumable_orders'])
 
 export interface ListSSEContext {
   loadedIds: Set<RecordId>
@@ -557,7 +560,12 @@ export function useListSSE({
       if (shouldHandleEventRef.current && !shouldHandleEventRef.current(event, context)) {
         return
       }
-      if (staleOnly) {
+      // SSE rows can omit applicant aliases, dates and pinyin fields. Do not guess membership.
+      const requiresServerMatch = CROSS_FIELD_ROOMS.has(room)
+        && context.searchFields.length > 1
+        && context.matchMode === DEFAULT_SEARCH_MATCH_MODE
+        && splitSegmentedSearchTerms(context.searchKeyword).length > 1
+      if (staleOnly || requiresServerMatch) {
         runtime.markStale()
         return
       }
@@ -577,6 +585,7 @@ export function useListSSE({
     onSafePatchRef,
     queryClient,
     queryKeyRef,
+    room,
     staleOnly,
     moveUpdatedRowToStartWhenUnsorted,
     shouldHandleEventRef,

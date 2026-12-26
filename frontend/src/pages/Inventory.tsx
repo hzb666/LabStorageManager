@@ -181,7 +181,7 @@ function useProcedureInventoryAvailability(result: ProcedureInventorySearchRespo
   const casQuery = result?.cas_query?.trim() ?? ''
   const query = useQuery({
     queryKey: ['procedure-inventory-availability', casQuery],
-    queryFn: () => fetchProcedureInventoryFoundCasNumbers(casQuery),
+    queryFn: ({ signal }) => fetchProcedureInventoryFoundCasNumbers(casQuery, signal),
     enabled: casQuery.length > 0,
     staleTime: 30_000,
   })
@@ -193,7 +193,7 @@ function useProcedureInventoryAvailability(result: ProcedureInventorySearchRespo
   }
 }
 
-async function fetchProcedureInventoryFoundCasNumbers(casQuery: string): Promise<string[]> {
+async function fetchProcedureInventoryFoundCasNumbers(casQuery: string, signal: AbortSignal): Promise<string[]> {
   const targetCasNumbers = new Set(splitCasQuery(casQuery))
   const foundCasNumbers = new Set<string>()
   let skip = 0
@@ -206,7 +206,7 @@ async function fetchProcedureInventoryFoundCasNumbers(casQuery: string): Promise
       match_mode: SEARCH_MATCH_MODES.EXACT,
       skip,
       limit: PROCEDURE_AVAILABILITY_PAGE_SIZE,
-    })
+    }, { signal })
     const page = response.data as InventoryAvailabilityPage
     collectFoundCasNumbers(page.data, targetCasNumbers, foundCasNumbers)
     if (foundCasNumbers.size >= targetCasNumbers.size) {

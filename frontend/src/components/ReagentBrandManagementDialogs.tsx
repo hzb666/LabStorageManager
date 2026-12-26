@@ -79,13 +79,13 @@ function useReagentBrandList(open: boolean, searchInput: string) {
   const search = searchInput.trim()
   return useQuery({
     queryKey: [...REAGENT_BRAND_QUERY_KEY, search],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const response = await reagentBrandAPI.list({
         search: search || undefined,
         sort_by: 'name',
         sort_order: 'asc',
         limit: REAGENT_BRAND_GRID_LIMIT,
-      })
+      }, { signal })
       return response.data
     },
     enabled: open,
@@ -96,12 +96,12 @@ function useReagentBrandList(open: boolean, searchInput: string) {
 function useReagentBrandTotal(open: boolean) {
   return useQuery({
     queryKey: [...REAGENT_BRAND_QUERY_KEY, 'total'],
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       const response = await reagentBrandAPI.list({
         sort_by: 'name',
         sort_order: 'asc',
         limit: 1,
-      })
+      }, { signal })
       return response.data.total
     },
     enabled: open,
