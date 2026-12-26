@@ -469,8 +469,9 @@ async def resolve_structure_cas(
     db: DBSession,
 ) -> CompoundStructureCacheResponse:
     try:
+        # 鉴权依赖已经完成，外部解析期间不应继续持有请求会话的连接。
+        db.close()
         return await resolve_cas_to_cache(
-            db,
             cas_number=payload.cas_number,
             force=payload.force,
             overwrite_manual=payload.overwrite_manual,
@@ -506,8 +507,9 @@ async def confirm_pubchem_candidate(
     db: DBSession,
 ) -> CompoundStructureCacheResponse:
     try:
+        # 鉴权依赖已经完成，外部解析期间不应继续持有请求会话的连接。
+        db.close()
         return await confirm_pubchem_cid_to_cache(
-            db,
             cas_number=cas_number,
             cid=payload.cid,
             overwrite_manual=payload.overwrite_manual,

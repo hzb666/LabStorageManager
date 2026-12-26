@@ -12,6 +12,7 @@ from app.api.mutation_operations import MutationTrackedRoute
 from app.core.auth import AdminUser, get_current_user, require_admin
 from app.core.config import settings
 from app.core.constants import INVALID_FILENAME_PREFIX, INVALID_FILENAME_SEGMENTS, MAX_PAGE_SIZE
+from app.core.db_execution import serialized_db_endpoint
 from app.core.request_utils import get_client_ip, get_request_id, get_request_is_cli
 from app.core.time_utils import get_utc_now, utc_iso_str
 from app.database import get_db
@@ -427,7 +428,8 @@ def toggle_visibility_announcement(
 
 
 @router.post("/upload-image")
-async def upload_announcement_image(
+@serialized_db_endpoint
+def upload_announcement_image(
     file: UploadFile,
     request: Request,
     db: Annotated[Session, Depends(get_db)],

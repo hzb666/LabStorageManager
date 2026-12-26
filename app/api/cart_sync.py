@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from sqlmodel import Session, select
 
 from app.core.auth import get_current_user
+from app.core.db_execution import admit_serialized_db, serialized_db_endpoint
 from app.database import get_db
 from app.models.reagent_order import ReagentOrder
 from app.services.cas_utils import normalize_cas
@@ -96,8 +97,9 @@ def match_reagent_order(db: Session, item: CartItem) -> MatchedItem:
 
 
 # ==================== API 路由 ====================
-@router.post("", response_model=CartSyncResponse, dependencies=[Depends(get_current_user)])
-async def sync_cart(
+@router.post("", response_model=CartSyncResponse, dependencies=[Depends(admit_serialized_db, scope="function"), Depends(get_current_user)])
+@serialized_db_endpoint
+def sync_cart(
     request: CartItemRequest,
     db: Annotated[Session, Depends(get_db)]
 ):

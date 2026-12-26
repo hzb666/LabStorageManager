@@ -10,6 +10,7 @@ import threading
 from collections import deque
 from collections.abc import AsyncGenerator
 from contextlib import suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Self
@@ -36,6 +37,9 @@ from app.core.time_utils import get_utc_now, utc_iso_str
 from app.services.sse_redis import redis_pubsub
 
 logger = logging.getLogger(__name__)
+# 不使用操作凭据、会话 ID 或客户端传入的请求 ID 关联公开事件。
+CHANGE_HEADER = "X-Dashboard-Change"
+current_change_id: ContextVar[str | None] = ContextVar("current_change_id", default=None)
 
 
 class SSECapacityError(RuntimeError):
@@ -55,6 +59,7 @@ class SSEClient:
     token_hash: str | None = None
     revoked: bool = False
     revoke_reason: str | None = None
+    summary_only: bool = False
 
 
 @dataclass
@@ -77,6 +82,7 @@ class SSESubscriptionRequest:
     user_id: int | None = None
     session_id: int | None = None
     token_hash: str | None = None
+    summary_only: bool = False
 
 
 class SSEManager:
@@ -101,6 +107,10 @@ class SSEManager:
         self._slow_client_disconnects = 0
         self._initialized = True
 
+    @property
+    def client_count(self) -> int:
+        return len(self._clients)
+
     @staticmethod
     def new_client_id() -> str:
         return secrets.token_hex(SSE_CLIENT_ID_TOKEN_HEX_LENGTH)
@@ -124,6 +134,7 @@ class SSEManager:
             user_id=request.user_id,
             session_id=request.session_id,
             token_hash=request.token_hash,
+            summary_only=request.summary_only,
         )
         for room in normalized_rooms:
             client.last_seq_by_room[room] = max(0, int(request.last_seq_by_room.get(room, 0)))
@@ -137,32 +148,26 @@ class SSEManager:
             if len(self._rooms) + len(new_rooms) > SSE_MAX_ROOMS:
                 raise SSECapacityError("SSE room limit reached")
 
+            # Membership changes are atomic on the owning loop. No suspension between
+            # registering a client and attaching all rooms, even on cancellation.
+            for room in new_rooms:
+                self._rooms[room] = SSERoom(name=room)
             self._clients[request.client_id] = client
-            local_rooms = [self._rooms.setdefault(room, SSERoom(name=room)) for room in normalized_rooms]
-
-        for local_room in local_rooms:
-            async with local_room.lock:
-                local_room.clients.add(request.client_id)
-
+            for room in normalized_rooms:
+                self._rooms[room].clients.add(request.client_id)
         return client
 
     async def unsubscribe(self, client: SSEClient) -> None:
-        for room in list(client.rooms):
-            local_room = await self.get_room(room)
-            async with local_room.lock:
-                local_room.clients.discard(client.client_id)
-
-            # 无客户端房间及时回收，限制内存占用。
-            async with self._manager_lock:
-                current_room = self._rooms.get(room)
-                if current_room is not local_room:
-                    continue
-                async with current_room.lock:
-                    if not current_room.clients:
-                        self._rooms.pop(room, None)
-
         async with self._manager_lock:
-            self._clients.pop(client.client_id, None)
+            if self._clients.get(client.client_id) is not client:
+                return
+            self._clients.pop(client.client_id)
+            for room in client.rooms:
+                current = self._rooms.get(room)
+                if current is not None:
+                    current.clients.discard(client.client_id)
+                    if not current.clients:
+                        self._rooms.pop(room)
 
     async def _next_seq(self, room: str) -> tuple[int, str]:
         # Redis 不可用时退回本地序号，至少保证单进程内有序。
@@ -182,6 +187,7 @@ class SSEManager:
         data: dict[str, Any],
         *,
         actor_client_id: str | None = None,
+        change_id: str | None = None,
     ) -> int:
         if actor_client_id is None:
             actor_client_id = get_current_sse_client_id()
@@ -197,6 +203,9 @@ class SSEManager:
             "origin": self._origin,
             "actor_client_id": actor_client_id,
         }
+
+        if change_id:
+            event["change_id"] = change_id
 
         local_delivered = await self._push_local(room, event_type, event)
         redis_count = await asyncio.to_thread(redis_pubsub.publish, redis_key(f"sse:{room}"), event)
@@ -219,19 +228,27 @@ class SSEManager:
             actor_client_id = get_current_sse_client_id()
         background_tasks.add_task(
             self._broadcast_safely, room, event_type, deepcopy(data), actor_client_id=actor_client_id,
+            change_id=current_change_id.get(),
         )
 
     async def _broadcast_safely(
         self, room: str, event_type: str, data: dict[str, Any], *, actor_client_id: str | None,
+        change_id: str | None,
     ) -> None:
         try:
-            await self.broadcast(room, event_type, data, actor_client_id=actor_client_id)
+            await self.broadcast(
+                room, event_type, data, actor_client_id=actor_client_id, change_id=change_id,
+            )
         except Exception:
             logger.exception("SSE notification failed room=%s event=%s", room, event_type)
 
     @staticmethod
-    def _build_sse_message(event_type: str, full_event: dict[str, Any]) -> str:
-        payload = json.dumps(full_event, ensure_ascii=False)
+    def _build_sse_message(
+        event_type: str, full_event: dict[str, Any], *, summary_only: bool = False,
+    ) -> str:
+        # 统计订阅只用信封。保留每条序号、来源和 change_id，不改共享的回放原件。
+        event = {**full_event, "data": {}} if summary_only else full_event
+        payload = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
         return f"event: {event_type}\ndata: {payload}\n\n"
 
     @staticmethod
@@ -262,13 +279,15 @@ class SSEManager:
 
         replay_events.sort(key=self._replay_sort_key)
         return [
-            self._build_sse_message(str(event.get("event") or "message"), event)
+            self._build_sse_message(
+                str(event.get("event") or "message"), event, summary_only=client.summary_only,
+            )
             for event in replay_events
         ]
 
     async def _push_local(self, room: str, event_type: str, full_event: dict[str, Any]) -> int:
         local_room = await self.get_room(room)
-        sse_message = self._build_sse_message(event_type, full_event)
+        messages: dict[bool, str] = {}
 
         async with local_room.lock:
             local_room.replay_buffer.append(dict(full_event))
@@ -283,8 +302,12 @@ class SSEManager:
                 # 会话已撤销的连接不再接收业务事件，防止“被踢后仍收流”。
                 continue
 
+            if client.summary_only not in messages:
+                messages[client.summary_only] = self._build_sse_message(
+                    event_type, full_event, summary_only=client.summary_only,
+                )
             try:
-                client.queue.put_nowait(sse_message)
+                client.queue.put_nowait(messages[client.summary_only])
                 if client.queue_full_streak:
                     client.queue_full_streak = 0
                 delivered += 1
@@ -524,6 +547,7 @@ class SSEManager:
             name="sse-redis-reader",
         )
 
+        queue_get_task: asyncio.Task[dict[str, Any]] | None = None
         try:
             while True:
                 queue_get_task = asyncio.create_task(message_queue.get(), name="sse-redis-message-get")
@@ -556,7 +580,11 @@ class SSEManager:
                     raise RuntimeError("SSE Redis reader worker exited unexpectedly")
         finally:
             stop_event.set()
-            redis_pubsub.close_pubsub(pubsub)
+            if queue_get_task is not None and not queue_get_task.done():
+                queue_get_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await queue_get_task
+            await asyncio.to_thread(redis_pubsub.close_pubsub, pubsub)
             with suppress(Exception):
                 await reader_task
 
@@ -580,13 +608,16 @@ class SSEManager:
                     continue
 
                 self._mark_local_clients_stale()
-                await self._consume_pubsub(pubsub)
+                # _consume_pubsub owns cleanup once the reader takes over.
+                active_pubsub, pubsub = pubsub, None
+                await self._consume_pubsub(active_pubsub)
 
             except Exception:
                 logger.exception("SSE Redis listener error; retrying")
                 await asyncio.sleep(SSE_REDIS_LISTENER_ERROR_RETRY_SECONDS)
             finally:
-                redis_pubsub.close_pubsub(pubsub)
+                if pubsub is not None:
+                    await asyncio.to_thread(redis_pubsub.close_pubsub, pubsub)
 
     async def stream(
         self,

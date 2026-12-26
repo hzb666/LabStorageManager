@@ -5,11 +5,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from datetime import timedelta
 from typing import Annotated
 
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.types import Receive, Scope, Send
 
 from app.api.deps import SSEAuthFailure, SSECurrentSession, get_sse_current_session
 from app.core.auth import is_token_session_active
@@ -17,10 +21,16 @@ from app.core.constants import SSERoom
 from app.core.request_utils import get_client_ip
 from app.core.time_utils import get_utc_now
 from app.models.user import User
-from app.services.sse_manager import SSECapacityError, SSESubscriptionRequest, sse_manager
+from app.services.sse_manager import (
+    SSECapacityError,
+    SSEClient,
+    SSESubscriptionRequest,
+    sse_manager,
+)
 
 router = APIRouter(tags=["Events"])
 SSE_SESSION_REVALIDATE_SECONDS = 15
+SUMMARY_VIEW = "summary"
 
 ALLOWED_SSE_ROOMS = {
     SSERoom.INVENTORY,
@@ -112,7 +122,45 @@ def _build_auth_invalid_response(failure: SSEAuthFailure) -> StreamingResponse:
     )
 
 
-@router.get("/events")
+async def _release(client: SSEClient) -> None:
+    with CancelScope(shield=True):
+        await sse_manager.unsubscribe(client)
+
+
+async def _subscription_lifetime(request: Request) -> AsyncIterator[None]:
+    # Function-scoped DB dependencies exit between endpoint return and ASGI send.
+    # Also own the subscription here in case that handoff is interrupted.
+    try:
+        yield
+    finally:
+        client = getattr(request.state, "sse_subscription", None)
+        if client is not None:
+            await _release(client)
+
+
+class _SubscriptionResponse(StreamingResponse):
+    """Own the subscription even if ASGI send fails before the first iteration."""
+
+    def __init__(self, client: SSEClient, messages: AsyncIterator[str]) -> None:
+        self.client = client
+        super().__init__(
+            messages,
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await _release(self.client)
+
+
+@router.get("/events", dependencies=[Depends(_subscription_lifetime)])
 async def sse_events(
     request: Request,
     current: Annotated[SSECurrentSession, Depends(get_sse_current_session)],
@@ -137,6 +185,7 @@ async def sse_events(
         request.query_params.get("last_seq_by_room", ""),
     )
 
+    token_hash = current_session.token_hash
     client_id = sse_manager.new_client_id()
     try:
         client = await sse_manager.subscribe(
@@ -144,9 +193,10 @@ async def sse_events(
                 client_id=client_id,
                 rooms=rooms,
                 last_seq_by_room=last_seq_by_room,
+                summary_only=request.query_params.get("view") == SUMMARY_VIEW,
                 user_id=current_user.id,
                 session_id=current_session.id,
-                token_hash=current_session.token_hash,
+                token_hash=token_hash,
             )
         )
     except SSECapacityError as exc:
@@ -154,15 +204,15 @@ async def sse_events(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="SSE connection capacity reached",
         ) from exc
-    await sse_manager.start_listener()
 
-    async def event_generator():
+    async def messages() -> AsyncIterator[str]:
         connected_payload = {
             "client_id": client_id,
             "rooms": rooms,
             "last_seq_by_room": last_seq_by_room,
         }
-        yield f"event: connected\ndata: {json.dumps(connected_payload, ensure_ascii=False)}\n\n"
+        payload = json.dumps(connected_payload, ensure_ascii=False, separators=(",", ":"))
+        yield f"event: connected\ndata: {payload}\n\n"
         for replay_message in await sse_manager.collect_replay_messages(client):
             if await request.is_disconnected():
                 break
@@ -176,9 +226,17 @@ async def sse_events(
 
             now_utc = get_utc_now()
             if now_utc >= next_revalidate_at:
-                if not is_token_session_active(current_session.token_hash, client_ip=client_ip):
-                    sse_manager.notify_session_revoked(
-                        token_hash=current_session.token_hash,
+                active = await run_in_threadpool(
+                    is_token_session_active, token_hash, client_ip=client_ip,
+                )
+                # A kick/logout can arrive while the database check is running.
+                if client.revoked:
+                    yield sse_manager.build_auth_invalid_message(client.revoke_reason or "session_revoked")
+                    return
+                if not active:
+                    await run_in_threadpool(
+                        sse_manager.notify_session_revoked,
+                        token_hash=token_hash,
                         reason="session_revalidation_failed",
                     )
                     yield sse_manager.build_auth_invalid_message("session_revalidation_failed")
@@ -187,12 +245,17 @@ async def sse_events(
 
             yield message
 
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    async def event_generator() -> AsyncIterator[str]:
+        try:
+            async for message in messages():
+                yield message
+        finally:
+            await _release(client)
+
+    try:
+        request.state.sse_subscription = client
+        await sse_manager.start_listener()
+        return _SubscriptionResponse(client, event_generator())
+    except BaseException:
+        await _release(client)
+        raise

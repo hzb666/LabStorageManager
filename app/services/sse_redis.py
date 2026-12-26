@@ -33,7 +33,7 @@ class RedisPubSub:
             return 0
 
         try:
-            payload = json.dumps(message, ensure_ascii=False)
+            payload = json.dumps(message, ensure_ascii=False, separators=(",", ":"))
             return int(redis_client.publish(channel, payload))
         except redis.RedisError as error:
             handle_redis_error(error, "发布 SSE 消息", channel, source=redis_client)

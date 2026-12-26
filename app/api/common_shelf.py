@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from app.api.mutation_operations import MutationTrackedRoute
 from app.core.auth import CurrentSession, CurrentUser, NonPublicUser, get_current_user
 from app.core.constants import DEFAULT_PAGE_SIZE, SSEEventType, SSERoom
+from app.core.db_execution import serialized_db_endpoint
 from app.core.request_utils import get_request_is_cli, get_sse_client_id
 from app.core.time_utils import get_utc_now
 from app.database import DBSession
@@ -283,7 +284,8 @@ def get_common_shelf_group_items(group_key: str, db: DBSession):
 
 
 @router.post("/manual-add", response_model=dict)
-async def manual_add_common_shelf(
+@serialized_db_endpoint
+def manual_add_common_shelf(
     payload: CommonShelfManualCreate,
     request: Request,
     background_tasks: BackgroundTasks,
@@ -342,7 +344,8 @@ async def manual_add_common_shelf(
 
 
 @router.put("/groups/{group_key}", response_model=dict)
-async def update_common_shelf_group(
+@serialized_db_endpoint
+def update_common_shelf_group(
     background_tasks: BackgroundTasks,
     group_key: str,
     payload: CommonShelfGroupEditRequest,
@@ -461,7 +464,8 @@ async def update_common_shelf_group(
     "/groups/{group_key}/items/{item_id}",
     response_model=dict,
 )
-async def update_common_shelf_item(
+@serialized_db_endpoint
+def update_common_shelf_item(
     background_tasks: BackgroundTasks,
     group_key: str,
     item_id: int,
@@ -520,7 +524,8 @@ async def update_common_shelf_item(
 
 
 @router.post("/groups/{group_key}/add-bottles", response_model=dict, dependencies=[Depends(get_current_user)])
-async def add_common_shelf_bottles(
+@serialized_db_endpoint
+def add_common_shelf_bottles(
     group_key: str,
     payload: CommonShelfAddBottlesRequest,
     request: Request,
@@ -575,7 +580,8 @@ async def add_common_shelf_bottles(
 
 
 @router.post("/groups/{group_key}/remove-one", response_model=dict, dependencies=[Depends(get_current_user)])
-async def remove_one_common_shelf(
+@serialized_db_endpoint
+def remove_one_common_shelf(
     background_tasks: BackgroundTasks,
     group_key: str,
     payload: CommonShelfRemoveOneRequest,
@@ -634,7 +640,8 @@ async def remove_one_common_shelf(
     "/groups/{group_key}/items/{item_id}",
     response_model=dict,
 )
-async def delete_common_shelf_item(
+@serialized_db_endpoint
+def delete_common_shelf_item(
     background_tasks: BackgroundTasks,
     group_key: str,
     item_id: int,
@@ -686,7 +693,8 @@ async def delete_common_shelf_item(
 
 
 @router.delete("/groups/{group_key}", response_model=dict)
-async def delete_common_shelf_group(
+@serialized_db_endpoint
+def delete_common_shelf_group(
     background_tasks: BackgroundTasks,
     group_key: str,
     request: Request,

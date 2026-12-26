@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import replace
+from typing import Any, TypeVar
 
 from sqlmodel import Session
 
 from app.core.config import settings
+from app.core.db_execution import run_serialized_db
+from app.database import engine
 from app.models.compound_structure import (
     CompoundStructureCache,
     CompoundStructureSource,
@@ -37,6 +41,27 @@ class StructureManualProtectedError(StructureWorkflowError):
 
 class StructureValidationError(StructureWorkflowError):
     """Raised when user-supplied structure data is invalid."""
+
+
+_DBResult = TypeVar("_DBResult")
+
+
+def _run_with_new_session(
+    function: Callable[..., _DBResult],
+    *args: Any,
+    **kwargs: Any,
+) -> _DBResult:
+    """Keep a queued structure operation from retaining a request-owned session."""
+    with Session(engine) as db:
+        return function(db, *args, **kwargs)
+
+
+async def _run_structure_db(
+    function: Callable[..., _DBResult],
+    *args: Any,
+    **kwargs: Any,
+) -> _DBResult:
+    return await run_serialized_db(_run_with_new_session, function, *args, **kwargs)
 
 
 def _min_interval_seconds(rate_limit_per_second: float) -> float:
@@ -111,7 +136,6 @@ def _write_cache_result(
 
 
 async def resolve_cas_to_cache(
-    db: Session,
     *,
     cas_number: str,
     force: bool,
@@ -119,7 +143,7 @@ async def resolve_cas_to_cache(
 ) -> CompoundStructureCache:
     """Resolve one CAS through PubChem and persist the resulting cache row."""
     _ensure_pubchem_enabled()
-    existing = get_structure_cache(db, cas_number)
+    existing = await _run_structure_db(get_structure_cache, cas_number)
     if existing and existing.status == CompoundStructureStatus.RESOLVED and not force:
         return existing
     _ensure_manual_can_be_overwritten(existing, overwrite_manual=overwrite_manual)
@@ -134,10 +158,8 @@ async def resolve_cas_to_cache(
             max_retries=settings.chem_pubchem_max_retries,
         )
         result = await resolver.resolve_cas(cas_number)
-    return _write_cache_result(
-        db,
-        result.to_cache_write(),
-        skip_manual=not overwrite_manual,
+    return await _run_structure_db(
+        _write_cache_result, result.to_cache_write(), skip_manual=not overwrite_manual,
     )
 
 
@@ -158,7 +180,6 @@ async def preview_pubchem_candidates(cas_number: str) -> ResolvedStructure:
 
 
 async def confirm_pubchem_cid_to_cache(
-    db: Session,
     *,
     cas_number: str,
     cid: int,
@@ -167,7 +188,7 @@ async def confirm_pubchem_cid_to_cache(
     """Persist a manually selected PubChem CID as a verified cache row."""
     _ensure_pubchem_enabled()
     normalized_cas = _normalize_valid_cas(cas_number)
-    existing = get_structure_cache(db, normalized_cas)
+    existing = await _run_structure_db(get_structure_cache, normalized_cas)
     _ensure_manual_can_be_overwritten(existing, overwrite_manual=overwrite_manual)
     _ensure_cid_is_stored_candidate(
         existing,
@@ -188,7 +209,9 @@ async def confirm_pubchem_cid_to_cache(
     payload = result.to_cache_write()
     if payload.status == CompoundStructureStatus.RESOLVED:
         payload = replace(payload, manually_verified=True)
-    return _write_cache_result(db, payload, skip_manual=not overwrite_manual)
+    return await _run_structure_db(
+        _write_cache_result, payload, skip_manual=not overwrite_manual,
+    )
 
 
 def save_manual_molblock_to_cache(
