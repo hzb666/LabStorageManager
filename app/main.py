@@ -7,7 +7,7 @@ import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -16,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.api import (
     announcements,
@@ -37,6 +38,7 @@ from app.api import (
     user_sessions,
     users,
 )
+from app.api.list_snapshot import LIST_SNAPSHOT
 from app.core.api_errors import API_ERROR_CODE_HEADER
 from app.core.auth import (
     AUTH_ERROR_CODE_HEADER,
@@ -83,12 +85,13 @@ from app.services.log_queue import (
 )
 from app.services.mutation_operations import cleanup_mutation_operations
 from app.services.rate_limit import enforce_rate_limit
+from app.services.runtime_monitor import RuntimeMonitor
 from app.services.search_completion_scheduler import completion_scheduler
 from app.services.search_query_log_service import (
     start_search_query_log_worker,
     stop_search_query_log_worker,
 )
-from app.services.sse_manager import sse_manager
+from app.services.sse_manager import CHANGE_HEADER, current_change_id, sse_manager
 from app.services.structure_index_scheduler import (
     start_structure_index_scheduler,
     stop_structure_index_scheduler,
@@ -102,6 +105,9 @@ LOGIN_PATH = "/login"
 ROBOTS_PATH = "/robots.txt"
 HEALTH_PATH = "/health"
 UNAUTH_REDIRECT_EXEMPT_PATHS = {LOGIN_PATH, ROBOTS_PATH, HEALTH_PATH}
+DASHBOARD_CHANGE_PREFIXES = (
+    "/api/inventory/", "/api/reagent-orders/", "/api/consumable-orders/", "/api/common-shelf/",
+)
 CLI_CLIENT_NAME = "cli"
 CLI_ALLOWED_USER_PATHS = {
     "/api/users/login/token",
@@ -385,15 +391,23 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("Startup cache reset failed; continue without version-based reset")
     print_banner()
-    yield
-    await asyncio.to_thread(completion_scheduler.stop)
-    await stop_archive_scheduler()
-    await stop_structure_resolution_scheduler()
-    await stop_structure_index_scheduler()
-    stop_search_query_log_worker()
-    shutdown_async_file_logging()
-    await sse_manager.stop_listener()
-    logger.info("Shutting down...")
+    monitor = RuntimeMonitor(engine.pool, lambda: sse_manager.client_count)
+    if not settings.inventory_read_only:
+        monitor.start()
+        app.state.runtime_monitor = monitor
+    try:
+        yield
+    finally:
+        app.state.runtime_monitor = None
+        await monitor.stop()
+        await asyncio.to_thread(completion_scheduler.stop)
+        await stop_archive_scheduler()
+        await stop_structure_resolution_scheduler()
+        await stop_structure_index_scheduler()
+        stop_search_query_log_worker()
+        shutdown_async_file_logging()
+        await sse_manager.stop_listener()
+        logger.info("Shutting down...")
 
 
 # 创建 FastAPI 应用
@@ -417,9 +431,18 @@ async def sse_client_context_middleware(
 ) -> Response:
     """Expose current request's SSE client id to downstream broadcast code."""
     token = set_current_sse_client_id(get_sse_client_id(request))
+    is_change = request.method in mutation_operations.WRITE_METHODS and request.url.path.startswith(
+        DASHBOARD_CHANGE_PREFIXES
+    )
+    change_id = uuid.uuid4().hex if is_change else None
+    change_token = current_change_id.set(change_id)
     try:
-        return await call_next(request)
+        response = await call_next(request)
+        if change_id and response.status_code < 300:
+            response.headers[CHANGE_HEADER] = change_id
+        return response
     finally:
+        current_change_id.reset(change_token)
         reset_current_sse_client_id(token)
 
 
@@ -524,7 +547,7 @@ async def login_redirect_middleware(
         return await call_next(request)
 
     try:
-        _is_authenticated_request(request)
+        await run_in_threadpool(_is_authenticated_request, request)
     except HTTPException:
         return RedirectResponse(url=_build_login_redirect_url(request), status_code=302)
 
@@ -563,7 +586,10 @@ async def cli_guard_middleware(
     call_next: Callable[[Request], Awaitable[Response]],
 ) -> Response:
     """Apply CLI-specific rate limits and block sensitive operations for CLI tokens."""
-    cli_user_id = _resolve_cli_user_id(request)
+    # Anonymous requests (including health checks) need no worker for token decoding.
+    if not extract_access_token(request):
+        return await call_next(request)
+    cli_user_id = await run_in_threadpool(_resolve_cli_user_id, request)
     if cli_user_id is None:
         return await call_next(request)
 
@@ -574,7 +600,8 @@ async def cli_guard_middleware(
         )
 
     # CLI 统一按 user_id 限流，避免同一台机器上的多个普通用户互相抢额度。
-    enforce_rate_limit(
+    await run_in_threadpool(
+        enforce_rate_limit,
         scope="cli_api",
         identifier=str(cli_user_id),
         limit=settings.cli_rate_limit_count,
@@ -589,7 +616,10 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=[API_ERROR_CODE_HEADER, AUTH_ERROR_CODE_HEADER, "Retry-After", "X-Operation-ID"],
+    expose_headers=[
+        API_ERROR_CODE_HEADER, AUTH_ERROR_CODE_HEADER, "Retry-After", "X-Operation-ID",
+        "ETag", CHANGE_HEADER, LIST_SNAPSHOT,
+    ],
 )
 
 
@@ -605,7 +635,9 @@ async def security_headers_middleware(
     and adds CSP/HSTS/XFO headers to upload rejection (400/413), HTTPS redirects (307),
     and CSRF failures (403).
     """
-    response = await call_next(request)
+    monitor = getattr(request.app.state, "runtime_monitor", None)
+    with monitor.request(request.scope) if monitor else nullcontext():
+        response = await call_next(request)
     _apply_security_headers(response, request.url.path)
     return response
 

@@ -11,10 +11,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import Session, delete, select
 from sqlmodel import update as sql_update
 
+from app.api.dashboard_snapshot import DashboardSnapshotResponse
 from app.core.api_errors import ApiErrorCode, api_error
 from app.core.auth import CurrentUser, get_current_user, require_admin
 from app.core.constants import SSEEventType, SSERoom
 from app.core.db_compat import exec_delete_returning_first
+from app.core.db_execution import serialized_db_endpoint
 from app.core.request_utils import get_request_is_cli
 from app.core.time_utils import get_utc_now, utc_iso_str
 from app.database import DBSession
@@ -608,7 +610,8 @@ def _register_approval_routes(
     search_cache: dict[str, tuple[Any, Any]],
 ) -> None:
     @router.post("/{order_id}/approve", dependencies=[Depends(require_admin)])
-    async def approve_reagent_order(
+    @serialized_db_endpoint
+    def approve_reagent_order(
         background_tasks: BackgroundTasks,
         order_id: int,
         request: Request,
@@ -659,7 +662,8 @@ def _register_approval_routes(
         return order
 
     @router.post("/{order_id}/reject", dependencies=[Depends(require_admin)])
-    async def reject_reagent_order(
+    @serialized_db_endpoint
+    def reject_reagent_order(
         background_tasks: BackgroundTasks,
         order_id: int,
         request: Request,
@@ -709,7 +713,8 @@ def _register_arrival_routes(
     search_cache: dict[str, tuple[Any, Any]],
 ) -> None:
     @router.post("/{order_id}/confirm-arrival")
-    async def confirm_reagent_arrival(
+    @serialized_db_endpoint
+    def confirm_reagent_arrival(
         request: Request,
         background_tasks: BackgroundTasks,
         current_user: CurrentUser,
@@ -978,7 +983,7 @@ def _register_dashboard_routes(router: APIRouter) -> None:
             "total": len(orders),
         }
 
-    @router.get("/dashboard/my-reagent-orders")
+    @router.get("/dashboard/my-reagent-orders", response_class=DashboardSnapshotResponse)
     def get_my_reagent_orders(current_user: CurrentUser, db: DBSession):
         statement = select(ReagentOrder).where(
             ReagentOrder.applicant_id == current_user.id,
@@ -994,7 +999,10 @@ def _register_dashboard_routes(router: APIRouter) -> None:
             "total": len(orders),
         }
 
-    @router.get("/dashboard/admin/reagent-orders", dependencies=[Depends(require_admin)])
+    @router.get(
+        "/dashboard/admin/reagent-orders", dependencies=[Depends(require_admin)],
+        response_class=DashboardSnapshotResponse,
+    )
     def get_admin_reagent_orders(db: DBSession):
         cutoff = get_utc_now() - timedelta(days=DASHBOARD_ACTIVE_REJECTED_DAYS)
         statement = (
@@ -1232,7 +1240,8 @@ def _register_delete_order_route(
 ) -> None:
     # 删除试剂订单。
     @router.delete("/{order_id}", status_code=status.HTTP_204_NO_CONTENT)
-    async def delete_reagent_order(
+    @serialized_db_endpoint
+    def delete_reagent_order(
         background_tasks: BackgroundTasks,
         order_id: int,
         request: Request,
@@ -1268,7 +1277,8 @@ def _register_stock_in_route(
 ) -> None:
     # 执行试剂订单入库。
     @router.post("/{order_id}/stock-in", response_model=dict)
-    async def stock_in_reagent_order(
+    @serialized_db_endpoint
+    def stock_in_reagent_order(
         order_id: int,
         payload: StockInRequest,
         request: Request,

@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import datetime
+from threading import Lock
 from typing import Any
 
 from sqlmodel import Session
@@ -10,6 +11,14 @@ from app.core.constants import CACHE_MAX_ITEMS, CACHE_PRUNE_COUNT, MAX_PAGE_SIZE
 from app.services.spec_utils import format_specification
 
 CacheStore = dict[str, tuple[Any, datetime]]
+_cache_lock = Lock()
+_cache_revisions: dict[int, int] = {}
+
+
+def cache_revision(store: CacheStore) -> int:
+    # Only the three process-lifetime list caches need a generation fence.
+    with _cache_lock:
+        return _cache_revisions.get(id(store), 0)
 
 
 def normalize_pagination(skip: int, limit: int) -> tuple[int, int]:
@@ -24,15 +33,15 @@ def get_cached_result(
     now: Callable[[], datetime],
     ttl_seconds: int,
 ) -> dict[str, Any] | None:
-    if cache_key not in cache_store:
+    with _cache_lock:
+        entry = cache_store.get(cache_key)
+        if entry is None:
+            return None
+        cached_result, cached_time = entry
+        if (now() - cached_time).total_seconds() < ttl_seconds:
+            return cached_result
+        del cache_store[cache_key]
         return None
-
-    cached_result, cached_time = cache_store[cache_key]
-    if (now() - cached_time).total_seconds() < ttl_seconds:
-        return cached_result
-
-    del cache_store[cache_key]
-    return None
 
 
 def set_cached_result(
@@ -41,21 +50,26 @@ def set_cached_result(
     result: dict[str, Any],
     *,
     now: Callable[[], datetime],
+    revision: int,
 ) -> None:
-    cache_store[cache_key] = (result, now())
-    if len(cache_store) <= CACHE_MAX_ITEMS:
-        return
-
-    oldest_keys = sorted(cache_store.keys(), key=lambda key: cache_store[key][1])[:CACHE_PRUNE_COUNT]
-    for key in oldest_keys:
-        del cache_store[key]
+    with _cache_lock:
+        if revision != _cache_revisions.get(id(cache_store), 0):
+            return  # A write invalidated this snapshot while the SELECT was running.
+        cache_store[cache_key] = (result, now())
+        if len(cache_store) <= CACHE_MAX_ITEMS:
+            return
+        oldest_keys = sorted(cache_store, key=lambda key: cache_store[key][1])[:CACHE_PRUNE_COUNT]
+        for key in oldest_keys:
+            del cache_store[key]
 
 
 def clear_cache_by_prefix(cache_store: CacheStore, prefix: str = "list:") -> int:
-    keys_to_delete = [key for key in cache_store if key.startswith(prefix)]
-    for key in keys_to_delete:
-        del cache_store[key]
-    return len(keys_to_delete)
+    with _cache_lock:
+        _cache_revisions[id(cache_store)] = _cache_revisions.get(id(cache_store), 0) + 1
+        keys_to_delete = [key for key in cache_store if key.startswith(prefix)]
+        for key in keys_to_delete:
+            del cache_store[key]
+        return len(keys_to_delete)
 
 
 def empty_to_none(obj: Any, fields: list[str] | None = None) -> dict:

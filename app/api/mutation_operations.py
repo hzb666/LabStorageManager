@@ -11,7 +11,9 @@ from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import Response
 
+from app.api.list_snapshot import LIST_PATHS, wrap_list_handler
 from app.core.auth import get_current_user
+from app.core.db_execution import admit_serialized_db
 from app.database import DBSession
 from app.models.user import User
 from app.services.mutation_operations import (
@@ -97,17 +99,24 @@ class MutationTrackedRoute(APIRoute):
 
     def __init__(self, path: str, endpoint: Callable, **kwargs):
         full_path = path if path.startswith("/api/") else f"/api{path}"
-        self.tracks_operation = supports_operation(full_path) and bool(
-            WRITE_METHODS.intersection(kwargs.get("methods") or {"GET"})
-        )
+        methods = set(kwargs.get("methods") or {"GET"})
+        self.validates_list = full_path in LIST_PATHS and methods == {"GET"}
+        self.tracks_operation = supports_operation(full_path) and bool(WRITE_METHODS.intersection(methods))
         if self.tracks_operation:
             dependencies = list(kwargs.get("dependencies") or [])
             if not any(dependency.dependency is prepare_operation for dependency in dependencies):
                 dependencies.append(Depends(prepare_operation))
             kwargs["dependencies"] = dependencies
+        if getattr(endpoint, "requires_db_slot", False):
+            deps = list(kwargs.get("dependencies") or [])
+            if not any(dep.dependency is admit_serialized_db for dep in deps):
+                deps.insert(0, Depends(admit_serialized_db, scope="function"))
+            kwargs["dependencies"] = deps
         super().__init__(path, endpoint, **kwargs)
 
     def get_route_handler(self):
         handler = super().get_route_handler()
+        if self.validates_list:
+            return wrap_list_handler(handler)
         return wrap_operation_handler(handler) if self.tracks_operation else handler
 

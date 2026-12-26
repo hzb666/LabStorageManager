@@ -10,6 +10,7 @@ from sqlalchemy import and_, or_
 from sqlmodel import Session, delete, func, select
 from sqlmodel import update as sql_update
 
+from app.api.dashboard_snapshot import DashboardSnapshotResponse
 from app.api.mutation_operations import MutationTrackedRoute
 from app.core.api_errors import ApiErrorCode, api_error
 from app.core.auth import CurrentSession, CurrentUser, get_current_user, require_admin
@@ -21,6 +22,7 @@ from app.core.constants import (
     SSERoom,
 )
 from app.core.db_compat import exec_delete_returning_first
+from app.core.db_execution import serialized_db_endpoint
 from app.core.request_utils import get_request_is_cli, get_sse_client_id
 from app.core.time_utils import get_utc_now, utc_iso_str
 from app.database import DBSession
@@ -34,6 +36,7 @@ from app.models.consumable_order import (
 from app.models.user import User, UserRole
 from app.search_completion_db import CONSUMABLE_ORDER_COMPLETION_ENDPOINT
 from app.services.api_utils import (
+    cache_revision,
     clear_cache_by_prefix,
     empty_to_none,
     get_cached_result,
@@ -72,6 +75,7 @@ from app.services.search_matchers import (
     build_applicant_id_subquery,
     build_segmented_search_log_meta,
     build_text_same_field_segmented_clause,
+    is_all_search_field,
     split_segmented_search_terms,
 )
 from app.services.search_query_log_service import (
@@ -345,11 +349,13 @@ def _apply_consumable_order_search_term(
     search_field: str | None,
     fuzzy: bool,
     match_mode: TextMatchMode,
+    unique_binds: bool = False,
 ):
     applicant_id_subquery = build_applicant_id_subquery(
         search_value,
         fuzzy=fuzzy,
         match_mode=match_mode,
+        unique_binds=unique_binds,
     )
 
     fts_state = build_order_list_fts_state(
@@ -362,6 +368,7 @@ def _apply_consumable_order_search_term(
         allow_fts=True,
         logger=logger,
         log_label="Consumable order",
+        unique_binds=unique_binds,
     )
 
     if search_field and search_field != "all":
@@ -459,6 +466,18 @@ def _apply_consumable_order_segmented_search(
     fuzzy: bool,
     match_mode: TextMatchMode,
 ):
+    if is_all_search_field(search_field):
+        for term in terms:
+            value = normalize_order_list_search_value(term, fuzzy=fuzzy)
+            if not value:
+                continue
+            base = _apply_consumable_order_search_term(
+                base, search_value=value, search_field=None,
+                fuzzy=fuzzy, match_mode=match_mode,
+                unique_binds=True,
+            )
+        return base
+
     field_groups = _get_consumable_order_segmented_field_groups(search_field)
     if not field_groups:
         return base
@@ -473,7 +492,8 @@ def _apply_consumable_order_segmented_search(
 
 
 @router.post("/", response_model=ConsumableOrderResponse, status_code=status.HTTP_201_CREATED)
-async def create_consumable_order(
+@serialized_db_endpoint
+def create_consumable_order(
     background_tasks: BackgroundTasks,
     order: ConsumableOrderCreate,
     request: Request,
@@ -568,6 +588,7 @@ def list_consumable_orders(
     should_use_cache = is_first_page and not has_search
 
     if should_use_cache:
+        revision = cache_revision(SEARCH_CACHE)
         cached = get_cached_result(
             SEARCH_CACHE,
             cache_key,
@@ -668,7 +689,7 @@ def list_consumable_orders(
             "data": result["data"],
             "total": result["total"],
         }
-        set_cached_result(SEARCH_CACHE, cache_key, cache_data, now=get_utc_now)
+        set_cached_result(SEARCH_CACHE, cache_key, cache_data, now=get_utc_now, revision=revision)
 
     buffer_search_log(
         user_id=session.user_id,
@@ -685,6 +706,7 @@ def list_consumable_orders(
                 "status_filter": status_filter,
                 **build_segmented_search_log_meta(
                     segmented_terms,
+                    same_field=not is_all_search_field(search_field),
                     enabled=bool(segmented_terms),
                 ),
             },
@@ -743,7 +765,8 @@ def get_consumable_order(
 
 
 @router.put("/{order_id}", response_model=ConsumableOrderResponse)
-async def update_consumable_order(
+@serialized_db_endpoint
+def update_consumable_order(
     background_tasks: BackgroundTasks,
     order_id: int,
     order_update: ConsumableOrderUpdate,
@@ -837,7 +860,8 @@ async def update_consumable_order(
 
 
 @router.post("/{order_id}/approve", dependencies=[Depends(require_admin)])
-async def approve_consumable_order(
+@serialized_db_endpoint
+def approve_consumable_order(
     background_tasks: BackgroundTasks,
     order_id: int,
     request: Request,
@@ -887,7 +911,8 @@ async def approve_consumable_order(
 
 
 @router.post("/{order_id}/reject", dependencies=[Depends(require_admin)])
-async def reject_consumable_order(
+@serialized_db_endpoint
+def reject_consumable_order(
     background_tasks: BackgroundTasks,
     order_id: int,
     request: Request,
@@ -932,7 +957,8 @@ async def reject_consumable_order(
 
 
 @router.post("/{order_id}/complete")
-async def complete_consumable_order(
+@serialized_db_endpoint
+def complete_consumable_order(
     background_tasks: BackgroundTasks,
     order_id: int,
     request: Request,
@@ -1049,7 +1075,7 @@ def _admin_consumable_dashboard_clause(cutoff):
     )
 
 
-@router.get("/dashboard/my-consumable-orders")
+@router.get("/dashboard/my-consumable-orders", response_class=DashboardSnapshotResponse)
 def get_my_consumable_orders(
     current_user: CurrentUser,
     db: DBSession,
@@ -1070,7 +1096,10 @@ def get_my_consumable_orders(
     }
 
 
-@router.get("/dashboard/admin/consumable-orders", dependencies=[Depends(require_admin)])
+@router.get(
+    "/dashboard/admin/consumable-orders", dependencies=[Depends(require_admin)],
+    response_class=DashboardSnapshotResponse,
+)
 def get_admin_consumable_orders(db: DBSession):
     cutoff = get_utc_now() - timedelta(days=DASHBOARD_ACTIVE_REJECTED_DAYS)
     statement = (
@@ -1091,7 +1120,8 @@ def get_admin_consumable_orders(db: DBSession):
 
 
 @router.delete("/{order_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_consumable_order(
+@serialized_db_endpoint
+def delete_consumable_order(
     background_tasks: BackgroundTasks,
     order_id: int,
     request: Request,

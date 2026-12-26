@@ -12,6 +12,7 @@ from fastapi import (
     Depends,
     File,
     HTTPException,
+    Query,
     Request,
     UploadFile,
     status,
@@ -22,6 +23,7 @@ from sqlmodel import Session, func, select
 from sqlmodel import delete as sql_delete
 from sqlmodel import update as sql_update
 
+from app.api.dashboard_snapshot import DashboardSnapshotResponse
 from app.core.auth import NonPublicUser, get_current_user, require_admin, require_non_public
 from app.core.constants import (
     IMPORT_UPLOAD_RATE_LIMIT,
@@ -35,6 +37,7 @@ from app.core.constants import (
     SSERoom,
 )
 from app.core.db_compat import exec_delete_returning_first
+from app.core.db_execution import serialized_db_endpoint
 from app.core.request_utils import get_client_ip, get_request_is_cli, get_sse_client_id
 from app.core.time_utils import get_utc_now, is_display_day_age_at_least, utc_iso_str
 from app.database import DBSession, get_db
@@ -167,6 +170,7 @@ class InventoryImportQuery(BaseModel):
 
     default_storage_location: str | None = None
     default_is_hazardous: bool = False
+    detail_limit: int | None = Field(default=None, ge=0)
 
 
 class InventoryImportConfirmBody(BaseModel):
@@ -516,7 +520,8 @@ def _register_inventory_status_route(
     list_cache_prefix: str,
 ) -> None:
     @router.post("/{inventory_id}/toggle-not-in-stock", response_model=InventoryResponse)
-    async def toggle_not_in_stock(
+    @serialized_db_endpoint
+    def toggle_not_in_stock(
         background_tasks: BackgroundTasks,
         inventory_id: int,
         request: Request,
@@ -590,7 +595,8 @@ def _register_pending_stockin_route(
     list_cache_prefix: str,
 ) -> None:
     @router.post("/{inventory_id}/complete-stockin", response_model=InventoryResponse)
-    async def complete_pending_stockin(
+    @serialized_db_endpoint
+    def complete_pending_stockin(
         background_tasks: BackgroundTasks,
         inventory_id: int,
         payload: PendingStockInRequest,
@@ -643,7 +649,8 @@ def _register_pending_stockin_route(
         remaining_quantity: float
 
     @router.delete("/{inventory_id}/discard-pending-stockin")
-    async def discard_pending_stockin(
+    @serialized_db_endpoint
+    def discard_pending_stockin(
         background_tasks: BackgroundTasks,
         inventory_id: int,
         payload: DiscardPendingStockinRequest,
@@ -701,7 +708,8 @@ def _register_manual_and_dashboard_routes(
     _register_pending_stockin_route(router, search_cache, list_cache_prefix)
 
     @router.post("/manual-add", response_model=dict)
-    async def manual_add_inventory(
+    @serialized_db_endpoint
+    def manual_add_inventory(
         item_data: ManualInventoryCreate,
         request: Request,
         background_tasks: BackgroundTasks,
@@ -748,7 +756,7 @@ def _register_manual_and_dashboard_routes(
             "item_ids": [item.id for item in created_items],
         }
 
-    @router.get("/dashboard/my-borrows")
+    @router.get("/dashboard/my-borrows", response_class=DashboardSnapshotResponse)
     def get_my_borrows(
         current_user: Annotated[User, Depends(get_current_user)],
         db: Annotated[Session, Depends(get_db)],
@@ -816,7 +824,10 @@ def _register_manual_and_dashboard_routes(
             ),
         }
 
-    @router.get("/dashboard/admin/borrows", dependencies=[Depends(require_admin)])
+    @router.get(
+        "/dashboard/admin/borrows", dependencies=[Depends(require_admin)],
+        response_class=DashboardSnapshotResponse,
+    )
     def get_admin_borrows(db: Annotated[Session, Depends(get_db)]):
         statement = regular_inventory_query().where(
             Inventory.status == InventoryStatus.BORROWED,
@@ -853,7 +864,7 @@ def _register_manual_and_dashboard_routes(
             ),
         }
 
-    @router.get("/dashboard/pending-stockin")
+    @router.get("/dashboard/pending-stockin", response_class=DashboardSnapshotResponse)
     def get_pending_stockin(
         current_user: Annotated[User, Depends(get_current_user)],
         db: Annotated[Session, Depends(get_db)],
@@ -896,7 +907,10 @@ def _register_manual_and_dashboard_routes(
             ),
         }
 
-    @router.get("/dashboard/admin/pending-stockin", dependencies=[Depends(require_admin)])
+    @router.get(
+        "/dashboard/admin/pending-stockin", dependencies=[Depends(require_admin)],
+        response_class=DashboardSnapshotResponse,
+    )
     def get_admin_pending_stockin(db: Annotated[Session, Depends(get_db)]):
         statement = regular_inventory_query().where(
             Inventory.storage_location.is_(None),
@@ -951,16 +965,22 @@ def _register_import_routes(
         result: dict[str, Any],
         *,
         preview_token: str | None = None,
+        detail_limit: int | None = None,
+        confirmed: bool = False,
     ) -> dict[str, Any]:
+        # 只限制传输的明细。全量验证、入库、错误计数与旧客户端的返回值不变。
+        errors = result["errors"]
+        items = result.get("preview_items") or []
+        item_limit = 0 if confirmed and detail_limit is not None else detail_limit
         return {
             "message": message,
             "success": result["success"],
             "total_rows": result["total_rows"],
             "valid_rows": result.get("valid_rows", 0),
             "created": result["created"],
-            "errors_count": len(result["errors"]),
-            "errors": result["errors"] if result["errors"] else None,
-            "preview_items": result.get("preview_items") or None,
+            "errors_count": len(errors),
+            "errors": errors[:detail_limit] or None,
+            "preview_items": items[:item_limit] or None,
             "preview_token": preview_token,
         }
 
@@ -1026,7 +1046,9 @@ def _register_import_routes(
                     default_is_hazardous=query.default_is_hazardous,
                 )
                 preview_session_owns_file = True
-            return _format_import_response("Preview completed", result, preview_token=preview_token)
+            return _format_import_response(
+                "Preview completed", result, preview_token=preview_token, detail_limit=query.detail_limit,
+            )
         except ExcelImportError as exc:
             logger.warning("Inventory import preview rejected: %s", exc)
             raise HTTPException(
@@ -1050,6 +1072,7 @@ def _register_import_routes(
         background_tasks: BackgroundTasks,
         current_user: NonPublicUser,
         db: Annotated[Session, Depends(get_db)],
+        detail_limit: Annotated[int | None, Query(ge=0)] = None,
     ):
         from app.services.excel_service import confirm_inventory_import_from_excel
 
@@ -1078,7 +1101,9 @@ def _register_import_routes(
                         reason="inventory.import",
                     )
 
-            return _format_import_response("Import completed", result)
+            return _format_import_response(
+                "Import completed", result, detail_limit=detail_limit, confirmed=True,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
         except Exception:
@@ -1246,7 +1271,8 @@ def _register_borrow_route(
 ) -> None:
     # 借用库存项。
     @router.post("/{inventory_id}/borrow", response_model=InventoryResponse)
-    async def borrow_item(
+    @serialized_db_endpoint
+    def borrow_item(
         background_tasks: BackgroundTasks,
         inventory_id: int,
         request: Request,
@@ -1334,7 +1360,8 @@ def _register_return_route(
     list_cache_prefix: str,
 ) -> None:
     @router.post("/{inventory_id}/return-delete", status_code=status.HTTP_204_NO_CONTENT)
-    async def delete_zero_remaining_borrowed_item(
+    @serialized_db_endpoint
+    def delete_zero_remaining_borrowed_item(
         background_tasks: BackgroundTasks,
         inventory_id: int,
         return_data: InventoryBorrowReturn,
@@ -1370,7 +1397,8 @@ def _register_return_route(
 
     # 归还库存项。
     @router.post("/{inventory_id}/return", response_model=dict)
-    async def return_item(
+    @serialized_db_endpoint
+    def return_item(
         background_tasks: BackgroundTasks,
         inventory_id: int,
         return_data: InventoryBorrowReturn,

@@ -33,6 +33,13 @@ router = APIRouter(prefix="/reagent-brands", tags=["Reagent Brands"], route_clas
 VALID_REAGENT_BRAND_SORT_FIELDS = {"name", "updated_at"}
 
 
+class ReagentBrandNamesResponse(BaseModel):
+    data: list[str]
+    total: int
+    skip: int
+    limit: int
+
+
 class ReagentBrandListResponse(BaseModel):
     data: list[ReagentBrandResponse]
     total: int
@@ -196,7 +203,7 @@ def _commit_brand_with_audit(
         ) from exc
 
 
-@router.get("", response_model=ReagentBrandListResponse)
+@router.get("", response_model=ReagentBrandListResponse | ReagentBrandNamesResponse)
 def list_reagent_brands(
     current_user: CurrentUser,
     db: DBSession,
@@ -206,6 +213,7 @@ def list_reagent_brands(
     skip: int = 0,
     limit: int = 500,
     include_inactive: bool = False,
+    names_only: bool = False,
 ):
     if sort_by and sort_by not in VALID_REAGENT_BRAND_SORT_FIELDS:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid sort field")
@@ -218,11 +226,15 @@ def list_reagent_brands(
 
     total = db.exec(select(func.count()).select_from(query.subquery())).one()
     order_expr = _build_brand_order_expr(sort_by, sort_order)
-    rows = db.exec(
+    page = (
         query.order_by(*order_expr, ReagentBrand.name.asc(), ReagentBrand.id.asc())
         .offset(skip)
         .limit(limit)
-    ).all()
+    )
+    if names_only:
+        names = db.exec(page.with_only_columns(ReagentBrand.name)).all()
+        return ReagentBrandNamesResponse(data=list(names), total=int(total), skip=skip, limit=limit)
+    rows = db.exec(page).all()
     return {
         "data": [ReagentBrandResponse.model_validate(row) for row in rows],
         "total": int(total or 0),

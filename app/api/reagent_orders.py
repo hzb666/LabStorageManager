@@ -20,6 +20,7 @@ from app.core.constants import (
     SSEEventType,
     SSERoom,
 )
+from app.core.db_execution import serialized_db_endpoint
 from app.core.request_utils import get_request_is_cli, get_sse_client_id
 from app.core.time_utils import get_utc_now
 from app.database import DBSession
@@ -38,6 +39,7 @@ from app.models.user import User, UserRole
 from app.search_completion_db import REAGENT_ORDER_COMPLETION_ENDPOINT
 from app.services.api_utils import (
     add_inventory_specification,
+    cache_revision,
     clear_cache_by_prefix,
     empty_to_none,
     get_cached_result,
@@ -87,6 +89,7 @@ from app.services.search_matchers import (
     build_segmented_search_log_meta,
     build_text_same_field_segmented_clause,
     classify_cas_search,
+    is_all_search_field,
     split_exact_cas_search_terms,
     split_segmented_search_terms,
 )
@@ -306,11 +309,13 @@ def _apply_reagent_order_search_term(
     search_field: str | None,
     fuzzy: bool,
     match_mode: TextMatchMode,
+    unique_binds: bool = False,
 ):
     applicant_id_subquery = build_applicant_id_subquery(
         search_value,
         fuzzy=fuzzy,
         match_mode=match_mode,
+        unique_binds=unique_binds,
     )
 
     cas_mode, _ = classify_cas_search(search_value, fuzzy=fuzzy)
@@ -326,6 +331,7 @@ def _apply_reagent_order_search_term(
         allow_fts=not cas_exact_or_prefix,
         logger=logger,
         log_label="Reagent order",
+        unique_binds=unique_binds,
     )
 
     if search_field and search_field != "all":
@@ -395,6 +401,18 @@ def _apply_reagent_order_segmented_search(
     fuzzy: bool,
     match_mode: TextMatchMode,
 ):
+    if is_all_search_field(search_field):
+        for term in terms:
+            value = normalize_order_list_search_value(term, fuzzy=fuzzy)
+            if not value:
+                continue
+            base = _apply_reagent_order_search_term(
+                base, search_value=value, search_field=None,
+                fuzzy=fuzzy, match_mode=match_mode,
+                unique_binds=True,
+            )
+        return base
+
     field_groups = _get_reagent_order_segmented_field_groups(search_field)
     if not field_groups:
         return base
@@ -458,7 +476,8 @@ def _build_reagent_order_multi_cas_order_expr(cas_terms: list[str]):
 
 
 @router.post("/", response_model=ReagentOrderResponse, status_code=status.HTTP_201_CREATED)
-async def create_reagent_order(
+@serialized_db_endpoint
+def create_reagent_order(
     order: ReagentOrderCreate,
     request: Request,
     background_tasks: BackgroundTasks,
@@ -630,6 +649,7 @@ def list_reagent_orders(
     should_use_cache = is_first_page and not has_search
 
     if should_use_cache:
+        revision = cache_revision(SEARCH_CACHE)
         cached = get_cached_result(
             SEARCH_CACHE,
             cache_key,
@@ -734,7 +754,7 @@ def list_reagent_orders(
             "data": result["data"],
             "total": result["total"],
         }
-        set_cached_result(SEARCH_CACHE, cache_key, cache_data, now=get_utc_now)
+        set_cached_result(SEARCH_CACHE, cache_key, cache_data, now=get_utc_now, revision=revision)
 
     buffer_search_log(
         user_id=session.user_id,
@@ -752,6 +772,7 @@ def list_reagent_orders(
                 **build_multi_search_log_meta(search, enabled=bool(multi_cas_terms)),
                 **build_segmented_search_log_meta(
                     segmented_terms,
+                    same_field=not is_all_search_field(search_field),
                     enabled=bool(segmented_terms) and not multi_cas_terms,
                 ),
             },
@@ -963,7 +984,8 @@ def get_reagent_order(
 
 
 @router.put("/{order_id}", response_model=ReagentOrderResponse)
-async def update_reagent_order(
+@serialized_db_endpoint
+def update_reagent_order(
     order_id: int,
     order_update: ReagentOrderUpdate,
     request: Request,

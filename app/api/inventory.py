@@ -12,7 +12,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel
-from sqlalchemy import case
+from sqlalchemy import Integer, case, literal_column
 from sqlmodel import Session, delete, func, select
 
 from app.api.inventory_extended_routes import register_inventory_extended_routes
@@ -29,6 +29,7 @@ from app.core.constants import (
     SSERoom,
 )
 from app.core.db_compat import exec_delete_returning_first
+from app.core.db_execution import serialized_db_endpoint
 from app.core.request_utils import get_request_is_cli, get_sse_client_id, is_user_search_request
 from app.core.time_utils import get_utc_now
 from app.database import DBSession, get_db
@@ -36,6 +37,7 @@ from app.models.inventory import Inventory, InventoryResponse, InventoryStatus, 
 from app.models.user import User
 from app.search_completion_db import INVENTORY_COMPLETION_ENDPOINT
 from app.services.api_utils import (
+    cache_revision,
     clear_cache_by_prefix,
     get_cached_result,
     normalize_pagination,
@@ -47,6 +49,7 @@ from app.services.inventory_fts import (
     InventoryFTSError,
     apply_inventory_fts_filter,
     build_inventory_fts_rowid_subquery,
+    build_inventory_fts_terms_subquery,
     should_use_inventory_fts,
 )
 from app.services.inventory_operation_logger import (
@@ -69,6 +72,7 @@ from app.services.search_completion_entity_index import (
     sync_inventory_entity_completions,
 )
 from app.services.search_matchers import (
+    TRIGRAM_FTS_MIN_LEN,
     CASSearchMode,
     TextMatchMode,
     build_cas_search_clause,
@@ -80,8 +84,10 @@ from app.services.search_matchers import (
     classify_cas_search,
     collect_search_fields,
     combine_or_clauses,
+    is_all_search_field,
     split_exact_cas_search_terms,
     split_segmented_search_terms,
+    sqlite_contains_literal_clause,
     union_id_subqueries,
 )
 from app.services.search_query_log_service import (
@@ -435,12 +441,63 @@ def _get_inventory_segmented_field_groups(search_field: str | None):
     return list(INVENTORY_SEGMENTED_SEARCH_FIELD_GROUPS.values())
 
 
+def _is_inventory_fts_term(value: str) -> bool:
+    return (
+        should_use_inventory_fts(value)
+        and classify_cas_search(value, fuzzy=False)[0] == CASSearchMode.CONTAINS
+    )
+
+
+def _is_inventory_short_literal(value: str) -> bool:
+    return (
+        0 < len(value) < TRIGRAM_FTS_MIN_LEN
+        and not any(char in value for char in "%_\0")
+        and classify_cas_search(value, fuzzy=False)[0] == CASSearchMode.CONTAINS
+    )
+
+
+def _apply_inventory_cross_field_term(base, term: str, options: InventoryFilterOptions):
+    # Short terms share the outer scan. Do not build one UNION of full scans per word.
+    value = normalize_search_term(term) if options.fuzzy else term
+    if not value:
+        return base
+    if not options.fuzzy and _is_inventory_fts_term(value):
+        ids = _build_inventory_all_fts_subquery(value, unique_binds=True)
+        if ids is not None:
+            return base.where(Inventory.id.in_(ids))
+    return _apply_inventory_like_filters(
+        base, search_field=None, search_value=value,
+        fuzzy=options.fuzzy, match_mode=options.match_mode,
+    )
+
+
 def _apply_inventory_segmented_search(
     base,
     *,
     options: InventoryFilterOptions,
     terms: list[str],
+    fast_short: bool = False,
 ):
+    if is_all_search_field(options.search_field):
+        if not options.fuzzy:
+            fts_terms = [term for term in terms if _is_inventory_fts_term(term)]
+            if len(fts_terms) > 1:
+                try:
+                    ids = build_inventory_fts_terms_subquery(
+                        fts_terms, field_map=INVENTORY_SEARCH_FTS_FIELD_MAP,
+                    )
+                except InventoryFTSError:
+                    pass  # Preserve per-term fallback when FTS cannot be constructed.
+                else:
+                    base = base.where(Inventory.id.in_(ids))
+                    terms = [term for term in terms if term not in fts_terms]
+        for term in terms:
+            if fast_short and not options.fuzzy and _is_inventory_short_literal(term):
+                base = _apply_inventory_short_literal(base, term)
+            else:
+                base = _apply_inventory_cross_field_term(base, term, options)
+        return base
+
     field_groups = _get_inventory_segmented_field_groups(options.search_field)
     if not field_groups:
         return base
@@ -455,7 +512,7 @@ def _apply_inventory_segmented_search(
 
 
 
-def _build_inventory_all_fts_subquery(search_value: str):
+def _build_inventory_all_fts_subquery(search_value: str, *, unique_binds: bool = False):
     # 构建库存 ALL 模式 FTS 子查询，失败时返回 None 并走 LIKE 回退。
 
     try:
@@ -463,6 +520,7 @@ def _build_inventory_all_fts_subquery(search_value: str):
             search_value=search_value,
             search_field="all",
             field_map=INVENTORY_SEARCH_FTS_FIELD_MAP,
+            unique_binds=unique_binds,
         )
     except InventoryFTSError as exc:
         logger.warning("Inventory ALL-search FTS fallback to LIKE due to configuration error: %s", exc)
@@ -624,6 +682,7 @@ def _apply_inventory_filters(
     *,
     options: InventoryFilterOptions,
     segmented_terms: list[str] | None = None,
+    fast_short: bool = False,
 ):
     # 统一应用库存列表筛选，保持搜索语义同时降低主流程复杂度。
 
@@ -640,16 +699,33 @@ def _apply_inventory_filters(
             filtered,
             options=options,
             terms=terms,
+            fast_short=fast_short,
         )
 
     search_value = _normalize_inventory_search_value(options)
     if not search_value:
         return filtered
+    if (
+        fast_short
+        and is_all_search_field(options.search_field)
+        and options.match_mode == TextMatchMode.CONTAINS
+        and not options.fuzzy
+        and _is_inventory_short_literal(search_value)
+    ):
+        return _apply_inventory_short_literal(filtered, search_value)
     return _apply_inventory_search_term(
         filtered,
         options=options,
         search_value=search_value,
     )
+
+
+def _apply_inventory_short_literal(base, term: str):
+    return base.where(combine_or_clauses(
+        sqlite_contains_literal_clause(field, term)
+        for fields in INVENTORY_SEARCH_SQL_FIELD_MAP.values()
+        for field in fields
+    ))
 
 
 def _apply_inventory_like_filters(
@@ -826,6 +902,93 @@ register_inventory_extended_routes(router, SEARCH_CACHE, LIST_CACHE_PREFIX)
 register_inventory_timeline_routes(router)
 
 
+def _inventory_order_index_base(
+    db: Session, options: InventoryFilterOptions, *, segmented_terms: list[str],
+    sort_by: str | None, limit: int,
+):
+    """Use filter/time indexes for dense ALL FTS queries, never as a result limit."""
+    if (
+        not limit or sort_by or segmented_terms or options.fuzzy
+        or options.match_mode != TextMatchMode.CONTAINS
+        or not is_all_search_field(options.search_field)
+        or options.hazardous_only or options.structure_cas_numbers is not None
+        or options.structure_only_in_stock or _get_inventory_multi_cas_terms(options)
+    ):
+        return None
+    term = _normalize_inventory_search_value(options)
+    if not term or not _is_inventory_fts_term(term):
+        return None
+    hits = _build_inventory_all_fts_subquery(term)
+    if hits is None:
+        return None
+    # Only probe a bounded number of postings. This is a plan hint, not the total.
+    dense = 2048
+    if db.exec(select(func.count()).select_from(hits.limit(dense).subquery())).one() < dense:
+        return None
+    filtered = _apply_inventory_static_filters(regular_inventory_query(), options=options)
+    # Unary + is a no-op on the integer PK, but lets SQLite drive this from the
+    # status/CAS or created-at index instead of looking up and sorting every FTS hit.
+    return filtered.where(literal_column("+inventory.id", Integer()).in_(hits))
+
+
+def _load_inventory_search_page(
+    db: Session, query: InventoryListQuery, options: InventoryFilterOptions, *,
+    skip: int, limit: int, segmented_terms: list[str], multi_cas_terms: list[str],
+):
+    # Legacy sqlite3 does not begin a transaction on SELECT. Count, page and
+    # related reads must see the same WAL snapshot before we can skip empty pages.
+    connection = db.connection()
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN")
+
+    default_sort = not query.sort_by and options.structure_cas_numbers is None
+    base = _inventory_order_index_base(
+        db, options, segmented_terms=segmented_terms, sort_by=query.sort_by, limit=limit,
+    )
+    if base is None:
+        base = _apply_inventory_filters(
+            regular_inventory_query(), options=options, segmented_terms=segmented_terms,
+            fast_short=default_sort,
+        )
+    narrow_short = (
+        default_sort and not segmented_terms and not multi_cas_terms
+        and options.match_mode == TextMatchMode.CONTAINS and not options.fuzzy
+        and is_all_search_field(options.search_field)
+        and _is_inventory_short_literal((options.search or "").strip())
+    )
+    page_base = base
+    if narrow_short:
+        matches = base.with_only_columns(Inventory.id).subquery()
+        total, low, high = db.exec(select(func.count(), func.min(matches.c.id), func.max(matches.c.id))).one()
+        if total in (1, 2):
+            page_base = regular_inventory_query().where(Inventory.id.in_((low, high)))
+    else:
+        total = db.exec(select(func.count()).select_from(base.subquery())).one()
+    if not limit or skip >= total:
+        return total, []
+
+    order_expr = _inventory_list_order(query, options, multi_cas_terms)
+    return total, db.exec(page_base.order_by(*order_expr).offset(skip).limit(limit)).all()
+
+
+def _inventory_list_order(
+    query: InventoryListQuery, options: InventoryFilterOptions, multi_cas_terms: list[str],
+):
+    sort_by = query.sort_by
+    if not sort_by and not multi_cas_terms:
+        structure_order = _build_structure_order_expr(options.structure_cas_numbers)
+        if structure_order is not None:
+            return (structure_order, Inventory.created_at.desc(), Inventory.id.desc())
+    sort = _build_inventory_order_expr(sort_by, query.sort_order)
+    if multi_cas_terms:
+        sort = (_build_inventory_multi_cas_order_expr(multi_cas_terms), *sort)
+    if sort_by == "created_at":
+        return sort
+    if not sort_by:
+        return (*sort, Inventory.id.desc())
+    return (*sort, Inventory.created_at.desc(), Inventory.id.desc())
+
+
 @router.get("/")
 def list_inventory(
     request: Request,
@@ -897,6 +1060,7 @@ def list_inventory(
     should_use_cache = is_first_page and not has_search
 
     if should_use_cache:
+        revision = cache_revision(SEARCH_CACHE)
         cached = get_cached_result(
             SEARCH_CACHE,
             cache_key,
@@ -912,42 +1076,13 @@ def list_inventory(
 
     try:
         segmented_terms = _get_inventory_segmented_terms(filter_options)
-        base = _apply_inventory_filters(
-            regular_inventory_query(),
-            options=filter_options,
-            segmented_terms=segmented_terms,
+        multi_cas_terms = _get_inventory_multi_cas_terms(filter_options)
+        total, items = _load_inventory_search_page(
+            db, query, filter_options, skip=skip, limit=limit,
+            segmented_terms=segmented_terms, multi_cas_terms=multi_cas_terms,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-
-    total = db.exec(select(func.count()).select_from(base.subquery())).one()
-
-    multi_cas_terms = _get_inventory_multi_cas_terms(filter_options)
-    multi_cas_order_expr = _build_inventory_multi_cas_order_expr(multi_cas_terms)
-    structure_order_expr = (
-        _build_structure_order_expr(filter_options.structure_cas_numbers)
-        if has_structure_filter and not sort_by and multi_cas_order_expr is None
-        else None
-    )
-    order_expr = (
-        (multi_cas_order_expr, *_build_inventory_order_expr(sort_by, sort_order))
-        if multi_cas_order_expr is not None
-        else (
-            (structure_order_expr,)
-            if structure_order_expr is not None
-            else _build_inventory_order_expr(sort_by, sort_order)
-        )
-    )
-
-    stable_order = () if sort_by == "created_at" else (
-        Inventory.created_at.desc(),
-        Inventory.id.desc(),
-    )
-
-    if limit > 0:
-        items = db.exec(base.order_by(*order_expr, *stable_order).offset(skip).limit(limit)).all()
-    else:
-        items = []
 
     result_data = _attach_structure_matched_smiles(
         serialize_inventory_items(db, items),
@@ -967,7 +1102,7 @@ def list_inventory(
             "data": result["data"],
             "total": result["total"],
         }
-        set_cached_result(SEARCH_CACHE, cache_key, cache_data, now=get_utc_now)
+        set_cached_result(SEARCH_CACHE, cache_key, cache_data, now=get_utc_now, revision=revision)
 
     is_cli = get_request_is_cli(request)
     if is_cli or is_user_search_request(request):
@@ -992,6 +1127,7 @@ def list_inventory(
                     ),
                     **build_segmented_search_log_meta(
                         segmented_terms,
+                        same_field=not is_all_search_field(search_field),
                         enabled=bool(segmented_terms) and not multi_cas_terms,
                     ),
                 },
@@ -1017,7 +1153,8 @@ def get_inventory(inventory_id: int, db: DBSession):
 
 
 @router.put("/{inventory_id}", response_model=InventoryResponse, dependencies=[Depends(get_current_user)])
-async def update_inventory(
+@serialized_db_endpoint
+def update_inventory(
     inventory_id: int,
     update: InventoryUpdate,
     request: Request,
@@ -1170,7 +1307,8 @@ def _apply_inventory_pinyin_updates(item: Inventory, *, update_data: dict) -> No
 
 
 @router.delete("/{inventory_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_inventory(
+@serialized_db_endpoint
+def delete_inventory(
     background_tasks: BackgroundTasks,
     inventory_id: int,
     request: Request,
