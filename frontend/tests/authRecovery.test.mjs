@@ -98,7 +98,7 @@ function loadApplication(context, snapshot, code = authBundle) {
   return { ...compiled.exports, values }
 }
 
-test('only authenticated form writes use the three-second budget, while CAS and list reads retain their existing behavior', async (context) => {
+test('only authenticated form writes use the six-second budget, while CAS and list reads retain their existing behavior', async (context) => {
   const application = loadApplication(context, undefined, apiBundle)
   application.useAuthStore.getState().setAuth(user)
   const requests = []
@@ -111,7 +111,7 @@ test('only authenticated form writes use the three-second budget, while CAS and 
   await application.api.get('/inventory')
   await application.api.post('/inventory', {})
   assert.deepEqual(requests.slice(0, 3).map(config => config.timeout), [0, 0, 0])
-  assert.ok(requests[3].timeout > 2900 && requests[3].timeout <= 3000)
+  assert.ok(requests[3].timeout > 5900 && requests[3].timeout <= 6000)
   assert.equal(requests[0].url, '/chemical-info/64-17-5')
   assert.deepEqual(requests[1].params, { skip_chinese: true, cache_only: true })
 })
@@ -127,7 +127,7 @@ test('timeout classification distinguishes request failures from form validation
   }
 })
 
-test('business requests time out after three seconds without automatically retrying', async (context) => {
+test('business requests time out after six seconds without automatically retrying', async (context) => {
   const { createServer } = await import('node:http')
   const application = loadApplication(context, undefined, apiBundle)
   application.useAuthStore.getState().setAuth(user)
@@ -152,7 +152,7 @@ test('business requests time out after three seconds without automatically retry
       return true
     },
   )
-  assert.ok(Date.now() - started >= 2800)
+  assert.ok(Date.now() - started >= 5800)
   assert.equal(requests, 1)
 })
 

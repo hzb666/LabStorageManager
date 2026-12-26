@@ -9,7 +9,9 @@ import {
   triggerSessionInvalidation,
 } from '@/lib/authSession'
 import { registerSSEDisconnect, unregisterSSEDisconnect } from '@/lib/sseRuntime'
+import { probeSSESession } from '@/lib/sseSessionProbe'
 import { useSSEStore } from '@/store/sseStore'
+import { getAuthFlowEpoch } from '@/store/useStore'
 
 const SSE_RECONNECT_BASE_DELAY_MS = 1000
 const SSE_RECONNECT_MAX_DELAY_MS = 30000
@@ -23,6 +25,7 @@ export interface SSEEventEnvelope {
   origin?: string
   seq_source?: string
   actor_client_id?: string
+  change_id?: string
 }
 
 export type SSEEventHandler = (event: SSEEventEnvelope) => void
@@ -31,6 +34,7 @@ export interface SSEOptions {
   rooms: string[]
   handlers: Record<string, SSEEventHandler>
   autoConnect?: boolean
+  summaryOnly?: boolean
   withCredentials?: boolean
   onReconnect?: () => void
   onStreamStale?: () => void
@@ -113,10 +117,12 @@ function useResetRoomTracking(args: {
 function buildEventsUrl(args: {
   lastSeqByRoom: Record<string, number>
   roomsKey: string
+  summaryOnly: boolean
 }): string {
-  const { lastSeqByRoom, roomsKey } = args
+  const { lastSeqByRoom, roomsKey, summaryOnly } = args
   const base = getApiBaseUrl().replace(/\/$/, '')
   const qs = new URLSearchParams({ rooms: roomsKey })
+  if (summaryOnly) qs.set('view', 'summary')
 
   if (Object.keys(lastSeqByRoom).length > 0) {
     qs.set('last_seq_by_room', JSON.stringify(lastSeqByRoom))
@@ -367,35 +373,17 @@ function attachReconnectOnErrorListener(args: {
       return
     }
 
-    const controller = new AbortController()
-    const probeTimeout = globalThis.setTimeout(() => {
-      controller.abort()
-    }, 5000)
-
-    try {
-      const apiBaseUrl = getApiBaseUrl().replace(/\/$/, '')
-
-      const response = await fetch(`${apiBaseUrl}/users/me`, {
-        method: 'GET',
-        credentials: 'include',
-        cache: 'no-store',
-        signal: controller.signal,
+    const epoch = getAuthFlowEpoch()
+    const apiBaseUrl = getApiBaseUrl().replace(/\/$/, '')
+    const status = await probeSSESession(`${apiBaseUrl}/users/me`, epoch)
+    if (eventSourceRef.current !== null) return
+    if (epoch === getAuthFlowEpoch() && (status === 401 || status === 403)) {
+      disconnect()
+      void triggerSessionInvalidation({
+        notice: '登录状态已失效，请重新登录',
+        skipApi: true,
       })
-
-      if (response.status === 401 || response.status === 403) {
-        disconnect()
-
-        void triggerSessionInvalidation({
-          notice: '登录状态已失效，请重新登录',
-          skipApi: true,
-        })
-        return
-      }
-    } catch {
-      // 网络错误或 probe 超时：不要判定登录失效，
-      // 继续走后面的指数退避重连。
-    } finally {
-      globalThis.clearTimeout(probeTimeout)
+      return
     }
 
     if (!autoConnectRef.current || disposedRef.current) {
@@ -423,10 +411,34 @@ function attachReconnectOnErrorListener(args: {
   }
 }
 
+function useStreamLifetime(
+  autoConnect: boolean, connect: () => void, disconnect: () => void, disposedRef: RefObject<boolean>,
+) {
+  useEffect(() => {
+    disposedRef.current = false
+    // 切换标签页或 BFCache 暂存不等于退出，不改变这些场景下的错误探测和重连。
+    const onPageHide = (event: PageTransitionEvent) => {
+      if (event.persisted) return
+      disposedRef.current = true
+      disconnect()
+    }
+    window.addEventListener('pagehide', onPageHide)
+    registerSSEDisconnect(disconnect)
+    if (autoConnect) connect()
+    return () => {
+      disposedRef.current = true
+      window.removeEventListener('pagehide', onPageHide)
+      unregisterSSEDisconnect(disconnect)
+      disconnect()
+    }
+  }, [autoConnect, connect, disconnect, disposedRef])
+}
+
 export function useSSE({
   rooms,
   handlers,
   autoConnect = true,
+  summaryOnly = false,
   withCredentials = true,
   onReconnect,
   onStreamStale,
@@ -490,6 +502,7 @@ export function useSSE({
         stableRooms,
       }),
       roomsKey,
+      summaryOnly,
     })
     const es = new EventSource(eventsUrl, { withCredentials })
     eventSourceRef.current = es
@@ -554,6 +567,7 @@ export function useSSE({
     roomsKey,
     stableEventTypes,
     stableRooms,
+    summaryOnly,
     unregisterConnection,
     withCredentials,
   ])
@@ -562,18 +576,7 @@ export function useSSE({
     connectRef.current = connect
   }, [connect])
 
-  useEffect(() => {
-    disposedRef.current = false
-    registerSSEDisconnect(disconnect)
-    if (autoConnect) {
-      connect()
-    }
-    return () => {
-      disposedRef.current = true
-      unregisterSSEDisconnect(disconnect)
-      disconnect()
-    }
-  }, [autoConnect, connect, disconnect])
+  useStreamLifetime(autoConnect, connect, disconnect, disposedRef)
 
   return { connect, disconnect, isConnected, reconnectCount }
 }

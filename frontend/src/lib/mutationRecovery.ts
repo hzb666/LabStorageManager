@@ -131,9 +131,9 @@ function createStatusReader(client: AxiosInstance, options: RecoveryOptions) {
   const fetchStatus = async (config: InternalAxiosRequestConfig): Promise<StatusResult> => {
     try {
       const response = await withinDeadline(client.get<OperationResult>(`/mutation-operations/${config.mutationReceipt!.id}`, {
-        timeout: 1000,
+        timeout: 2000,
         headers: { 'X-Skip-Auth-Invalidation': '1' },
-      }), Date.now() + 1000, config)
+      }), Date.now() + 2000, config)
       return sameUser(config) ? response.data : null
     } catch (error) {
       if (axios.isAxiosError(error) && [401, 403, 404].includes(error.response?.status ?? 0)) return null
@@ -199,7 +199,7 @@ function createReconciler(client: AxiosInstance, options: RecoveryOptions, cache
       for (const offset of [0, 1000, 3000]) {
         await wait(Math.max(0, started + offset - Date.now()))
         if (!isCurrent(config)) return
-        const result = await read(config, Math.min(started + 4000, Date.now() + 1000))
+        const result = await read(config, Math.min(started + 4000, Date.now() + 2000))
         if (result === null) return
         if (result?.response) {
           notifyResult(config, result.response)
@@ -213,7 +213,7 @@ function createReconciler(client: AxiosInstance, options: RecoveryOptions, cache
   return { read, confirm, background }
 }
 
-/** 前台最多等待 3 秒；超时释放提交状态，后台查询到的原响应留给用户再次确认。 */
+/** 前台最多等待 6 秒；超时释放提交状态，后台查询到的原响应留给用户再次确认。 */
 export function installMutationRecovery(client: AxiosInstance, options: RecoveryOptions) {
   const receipts = new Map<string, Receipt>()
   const currentReceipt = (config: InternalAxiosRequestConfig) => receipts.get(requestIdentity(config, config.mutationReceipt!.scope))
@@ -259,7 +259,7 @@ export function installMutationRecovery(client: AxiosInstance, options: Recovery
   client.interceptors.request.use(async config => {
     const scope = options.getUserId()
     if (scope === null || !supportsRecovery(config)) return config
-    config.mutationDeadline = Date.now() + (options.foregroundMs ?? 3000)
+    config.mutationDeadline = Date.now() + (options.foregroundMs ?? 6000)
     const identity = requestIdentity(config, scope)
     const data: unknown = typeof config.data === 'string' ? JSON.parse(config.data) : config.data
     const fingerprint = stableJson({ params: config.params, data })
@@ -270,7 +270,7 @@ export function installMutationRecovery(client: AxiosInstance, options: Recovery
     receipts.set(identity, receipt)
     config.mutationReceipt = receipt
     config.headers.set('Idempotency-Key', receipt.id)
-    config.timeout = Math.min(config.timeout || 3000, Math.max(1, config.mutationDeadline - Date.now()))
+    config.timeout = Math.min(config.timeout || 6000, Math.max(1, config.mutationDeadline - Date.now()))
     const adapter = axios.getAdapter(config.adapter)
     config.adapter = request => withinDeadline(adapter(request), config.mutationDeadline!, request)
     return config

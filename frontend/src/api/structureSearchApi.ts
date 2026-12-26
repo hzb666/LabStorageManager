@@ -159,9 +159,10 @@ export const structureSearchAPI = {
 
   listCaches: async (
     params: StructureCacheListParams = {},
+    signal?: AbortSignal,
   ): Promise<StructureCacheListResponse> => {
     const response = await api.get<StructureCacheListResponse>('/chem/structures/cache', {
-      params,
+      params, signal,
     })
     return response.data
   },

@@ -1,6 +1,6 @@
 ﻿import axios from 'axios'
 import { getDeviceId, getDeviceName } from '@/lib/storage/appAuthMetaStorage'
-import { AxiosHeaders } from 'axios'
+import { AxiosHeaders, type AxiosRequestConfig } from 'axios'
 import { getApiBaseUrl } from '@/lib/apiConfig'
 import { getApiErrorMessage, isApiTimeoutError } from '@/lib/validationSchemas'
 import { resolveAuthNoticeByCode, triggerSessionInvalidation } from '@/lib/authSession'
@@ -8,10 +8,12 @@ import type { SearchMatchMode } from '@/lib/searchMatchMode'
 import { useSSEStore } from '@/store/sseStore'
 import { useAuthStore } from '@/store/useStore'
 import { installMutationRecovery } from '@/lib/mutationRecovery'
+import { createListReader } from '@/lib/listSnapshot'
 
 const API_BASE_URL = getApiBaseUrl()
 
 export type MutationOptions = { mutationScope?: string }
+type ListOptions = { signal?: AbortSignal; searchIntent?: 'user' | 'background' }
 
 export const api = axios.create({
   baseURL: API_BASE_URL,
@@ -80,9 +82,24 @@ const shouldTriggerAuthInvalidation = (args: {
   )
 }
 
+// 仅省略确认不消费客户端标识的读取。写入和所有搜索日志的 client_slot 保持原样。
+const READ_WITHOUT_SSE_ID = new Set([
+  '/users/', '/users/me', '/users/me/sessions/', '/users/search',
+  '/reagent-brands', '/announcements/', '/announcements/public',
+  '/search-completions/inline', '/search-completions/preferences',
+  '/dashboard/personal/summary', '/dashboard/admin/summary', '/dashboard/board/summary',
+  '/dashboard/admin/summary/window-stats', '/dashboard/board/summary/window-stats',
+  '/inventory/dashboard/my-borrows', '/inventory/dashboard/admin/borrows',
+  '/inventory/dashboard/pending-stockin', '/inventory/dashboard/admin/pending-stockin',
+  '/reagent-orders/dashboard/my-reagent-orders', '/reagent-orders/dashboard/admin/reagent-orders',
+  '/consumable-orders/dashboard/my-consumable-orders', '/consumable-orders/dashboard/admin/consumable-orders',
+])
+const GET_METHOD = 'get'
+
 // 请求拦截器使用 Cookie 认证，不读取 localStorage token。
 api.interceptors.request.use(
   (config) => {
+    if (config.method === GET_METHOD && READ_WITHOUT_SSE_ID.has(config.url ?? '')) return config
     const sseClientId = useSSEStore.getState().clientId
     if (sseClientId) {
       const headers = AxiosHeaders.from(config.headers)
@@ -103,7 +120,7 @@ api.interceptors.response.use(
   (response) => response,
   (error) => {
     if (axios.isAxiosError(error) && isApiTimeoutError(error)) {
-      error.message = `请求超时（${(error.config?.timeout ?? 3000) / 1000}秒），请先刷新确认操作结果，避免重复提交`
+      error.message = `请求超时（${(error.config?.timeout ?? 6000) / 1000}秒），请先刷新确认操作结果，避免重复提交`
     }
     const requestUrl = String(error.config?.url ?? '')
     const skipAuthInvalidation = hasSkipAuthInvalidationHeader(error.config?.headers)
@@ -267,9 +284,9 @@ export const authAPI = {
 
 // 设备会话 API。
 export const sessionAPI = {
-  list: () => api.get('/users/me/sessions'),
+  list: (options?: ListOptions) => api.get('/users/me/sessions/', { signal: options?.signal }),
   delete: (id: number) => api.delete(`/users/me/sessions/${id}`),
-  deleteAll: () => api.delete('/users/me/sessions'),
+  deleteAll: () => api.delete('/users/me/sessions/'),
   refresh: () => api.post('/users/me/sessions/refresh'),
   update: (id: number, data: { device_name: string }) =>
     api.patch(`/users/me/sessions/${id}`, data),
@@ -284,10 +301,10 @@ export const userAdminAPI = {
     full_name?: string
     role?: string
     is_active?: boolean
-  }) =>
-    api.get<UserAdminListResponse>('/users/', { params }),
+  }, options?: ListOptions) =>
+    api.get<UserAdminListResponse>('/users/', { params, signal: options?.signal }),
   create: (data: { username: string; password: string; full_name?: string; role: 'admin' | 'user' | 'public' }, options?: MutationOptions) =>
-    api.post('/users', data, options),
+    api.post('/users/', data, options),
   update: (id: number, data: { username?: string; full_name?: string; role?: string; is_active?: boolean }) =>
     api.put(`/users/${id}`, data),
   delete: (id: number) => api.delete(`/users/${id}`),
@@ -310,7 +327,7 @@ export const userAdminAPI = {
   },
   // 生成日志访问令牌
   generateLogsToken: (userId: number) => 
-    api.post<{ token: string }>(`/admin/users/${userId}/logs-token`),
+    api.post<{ token: string; username: string; user_id: number }>(`/admin/users/${userId}/logs-token`),
 }
 
 export interface UserSearchItem {
@@ -396,6 +413,12 @@ export interface DashboardPanelMetrics {
   threshold_days?: number | null
 }
 
+const listReagentOrders = createListReader<PaginatedResponse<unknown>>(api, '/reagent-orders/', true)
+const listConsumableOrders = createListReader<PaginatedResponse<unknown>>(api, '/consumable-orders/', true)
+const listInventory = createListReader<PaginatedResponse<unknown>>(api, '/inventory/', true)
+const listShelf = createListReader<PaginatedResponse<CommonShelfGroupApiRow>>(api, '/common-shelf/groups')
+const listNameMap = createListReader<PaginatedResponse<ChemicalNameMapItem>>(api, '/chemical-name-map')
+
 export const reagentOrderAPI = {
   list: (params?: PaginationParams & {
     status_filter?: ReagentOrderStatus
@@ -405,7 +428,7 @@ export const reagentOrderAPI = {
     match_mode?: SearchMatchMode
     sort_by?: string
     sort_order?: string
-  }) => api.get('/reagent-orders/', { params }),
+  }, options?: ListOptions) => listReagentOrders({ params, signal: options?.signal }),
   get: (id: number) => api.get(`/reagent-orders/${id}`),
   create: (data: {
     cas_number: string
@@ -421,7 +444,7 @@ export const reagentOrderAPI = {
     order_reason: ReagentOrderReason
     is_hazardous?: boolean
     notes?: string
-  }, options?: MutationOptions) => api.post('/reagent-orders', data, options),
+  }, options?: MutationOptions) => api.post('/reagent-orders/', data, options),
   update: (id: number, data: Record<string, unknown>) => api.put(`/reagent-orders/${id}`, data),
   delete: (id: number) => api.delete(`/reagent-orders/${id}`),
   approve: (id: number) => api.post(`/reagent-orders/${id}/approve`),
@@ -435,8 +458,8 @@ export const reagentOrderAPI = {
     casNumber: string,
     params?: { exclude_order_id?: number }
   ) => api.get<CASOverviewResponse>(`/reagent-orders/cas-overview/${casNumber}`, { params }),
-  getMyReagentOrders: () => api.get('/reagent-orders/dashboard/my-reagent-orders'),
-  getAdminReagentOrders: () => api.get('/reagent-orders/dashboard/admin/reagent-orders'),
+  getMyReagentOrders: (config?: AxiosRequestConfig) => api.get('/reagent-orders/dashboard/my-reagent-orders', config),
+  getAdminReagentOrders: (config?: AxiosRequestConfig) => api.get('/reagent-orders/dashboard/admin/reagent-orders', config),
   getArrivedOrders: () => api.get('/reagent-orders/dashboard/arrived-orders'),
   exportOrders: () => api.get('/reagent-orders/export', { responseType: 'blob' }),
 }
@@ -451,8 +474,8 @@ export const consumableOrderAPI = {
     match_mode?: SearchMatchMode
     sort_by?: string
     sort_order?: string
-  }) =>
-    api.get('/consumable-orders/', { params }),
+  }, options?: ListOptions) =>
+    listConsumableOrders({ params, signal: options?.signal }),
   get: (id: number) => api.get(`/consumable-orders/${id}`),
   create: (data: {
     name: string
@@ -464,15 +487,15 @@ export const consumableOrderAPI = {
     price?: number
     communication?: string
     notes?: string
-  }, options?: MutationOptions) => api.post('/consumable-orders', data, options),
+  }, options?: MutationOptions) => api.post('/consumable-orders/', data, options),
   update: (id: number, data: Record<string, unknown>) => api.put(`/consumable-orders/${id}`, data),
   delete: (id: number) => api.delete(`/consumable-orders/${id}`),
   approve: (id: number) => api.post(`/consumable-orders/${id}/approve`),
   reject: (id: number, reason: string) =>
     api.post(`/consumable-orders/${id}/reject`, { reason }),
   complete: (id: number) => api.post(`/consumable-orders/${id}/complete`),
-  getMyConsumableOrders: () => api.get('/consumable-orders/dashboard/my-consumable-orders'),
-  getAdminConsumableOrders: () => api.get('/consumable-orders/dashboard/admin/consumable-orders'),
+  getMyConsumableOrders: (config?: AxiosRequestConfig) => api.get('/consumable-orders/dashboard/my-consumable-orders', config),
+  getAdminConsumableOrders: (config?: AxiosRequestConfig) => api.get('/consumable-orders/dashboard/admin/consumable-orders', config),
   exportOrders: () => api.get('/consumable-orders/export', { responseType: 'blob' as const }),
 }
 
@@ -630,10 +653,11 @@ export const inventoryAPI = {
       sort_by?: string
       sort_order?: string
     },
-    options?: { searchIntent?: 'user' | 'background' },
+    options?: ListOptions,
   ) =>
-    api.get('/inventory/', {
+    listInventory({
       params,
+      signal: options?.signal,
       headers:
         options?.searchIntent === 'user'
           ? { 'X-Search-Intent': 'user' }
@@ -652,10 +676,10 @@ export const inventoryAPI = {
     api.post<{ status: InventoryStatus }>(`/inventory/${id}/toggle-not-in-stock`),
   update: (id: number, data: Record<string, unknown>) => api.put(`/inventory/${id}`, data),
   delete: (id: number) => api.delete(`/inventory/${id}`),
-  getMyBorrows: () => api.get('/inventory/dashboard/my-borrows'),
-  getAdminBorrows: () => api.get('/inventory/dashboard/admin/borrows'),
-  getPendingStockin: () => api.get('/inventory/dashboard/pending-stockin'),
-  getAdminPendingStockin: () => api.get('/inventory/dashboard/admin/pending-stockin'),
+  getMyBorrows: (config?: AxiosRequestConfig) => api.get('/inventory/dashboard/my-borrows', config),
+  getAdminBorrows: (config?: AxiosRequestConfig) => api.get('/inventory/dashboard/admin/borrows', config),
+  getPendingStockin: (config?: AxiosRequestConfig) => api.get('/inventory/dashboard/pending-stockin', config),
+  getAdminPendingStockin: (config?: AxiosRequestConfig) => api.get('/inventory/dashboard/admin/pending-stockin', config),
   completePendingStockin: (id: number, data: StockInPayload) =>
     api.post(`/inventory/${id}/complete-stockin`, data),
   discardPendingStockin: (id: number, data: { remaining_quantity: number }) =>
@@ -663,12 +687,15 @@ export const inventoryAPI = {
   getBorrowHistory: (id: number) => api.get(`/inventory/${id}/borrow-history`),
   getImportTemplate: () => api.get('/inventory/import/template'),
   downloadTemplate: () => api.get('/inventory/import/template', { responseType: 'blob' }),
-  previewImportExcel: (file: FormData) =>
+  previewImportExcel: (file: FormData, detailLimit?: number) =>
     api.post('/inventory/import/preview', file, {
+      params: { detail_limit: detailLimit },
       headers: { 'Content-Type': 'multipart/form-data' },
     }),
-  confirmImportExcel: (previewToken: string) =>
-    api.post('/inventory/import/confirm', { preview_token: previewToken }),
+  confirmImportExcel: (previewToken: string, detailLimit?: number) =>
+    api.post('/inventory/import/confirm', { preview_token: previewToken }, {
+      params: detailLimit === undefined ? undefined : { detail_limit: detailLimit },
+    }),
   manualAdd: (data: {
     cas_number: string
     name: string
@@ -798,18 +825,18 @@ export const dashboardAPI = {
   getPersonalSummary: () =>
     api.get<{ data: PersonalDashboardSummary }>('/dashboard/personal/summary'),
   getBoardSummary: () => api.get<{ data: DashboardBoardSummary }>('/dashboard/board/summary'),
-  getBoardSectionItems: (section: DashboardBoardSection, params?: Pick<PaginationParams, 'skip' | 'limit'>) =>
+  getBoardSectionItems: (section: DashboardBoardSection, params?: Pick<PaginationParams, 'skip' | 'limit'>, signal?: AbortSignal) =>
     api.get<PaginatedResponse<AdminDashboardPanelItem>>(`/dashboard/board/sections/${section}`, {
-      params,
+      params, signal,
     }),
   getBoardWindowStats: (windowDays = 7, allTime = false) =>
     api.get<{ data: AdminDashboardWindowStats }>('/dashboard/board/summary/window-stats', {
       params: { window_days: windowDays, all_time: allTime },
     }),
   getAdminSummary: () => api.get<{ data: AdminDashboardSummary }>('/dashboard/admin/summary'),
-  getAdminSectionItems: (section: DashboardAdminSection, params?: Pick<PaginationParams, 'skip' | 'limit'>) =>
+  getAdminSectionItems: (section: DashboardAdminSection, params?: Pick<PaginationParams, 'skip' | 'limit'>, signal?: AbortSignal) =>
     api.get<PaginatedResponse<AdminDashboardPanelItem>>(`/dashboard/admin/sections/${section}`, {
-      params,
+      params, signal,
     }),
   getAdminWindowStats: (windowDays = 7, allTime = false) =>
     api.get<{ data: AdminDashboardWindowStats }>('/dashboard/admin/summary/window-stats', {
@@ -948,8 +975,8 @@ export const commonShelfAPI = {
     match_mode?: SearchMatchMode
     sort_by?: string
     sort_order?: string
-  }) => {
-    const response = await api.get<PaginatedResponse<CommonShelfGroupApiRow>>('/common-shelf/groups', { params })
+  }, options?: ListOptions) => {
+    const response = await listShelf({ params, signal: options?.signal })
     return {
       ...response,
       data: {
@@ -1011,7 +1038,7 @@ export const chemicalNameMapAPI = {
     search_field?: string
     fuzzy?: boolean
     match_mode?: SearchMatchMode
-  }) => api.get<PaginatedResponse<ChemicalNameMapItem>>('/chemical-name-map', { params }),
+  }, options?: ListOptions) => listNameMap({ params, signal: options?.signal }),
   create: (data: {
     cas_number: string
     name: string
@@ -1033,12 +1060,17 @@ export const chemicalNameMapAPI = {
 }
 
 export const reagentBrandAPI = {
+  names: (limit: number) => api.get<PaginatedResponse<string | ReagentBrandItem>>('/reagent-brands', {
+    params: { limit, sort_by: 'name', sort_order: 'asc', names_only: true },
+  }),
   list: (params?: PaginationParams & {
     search?: string
     sort_by?: string
     sort_order?: string
     include_inactive?: boolean
-  }) => api.get<PaginatedResponse<ReagentBrandItem>>('/reagent-brands', { params }),
+  }, options?: ListOptions) => api.get<PaginatedResponse<ReagentBrandItem>>('/reagent-brands', {
+    params, signal: options?.signal,
+  }),
   create: (data: { name: string }, options?: MutationOptions) => api.post<ReagentBrandItem>('/reagent-brands', data, options),
   update: (id: number, data: { name: string }) =>
     api.put<ReagentBrandItem>(`/reagent-brands/${id}`, data),
@@ -1059,6 +1091,11 @@ export interface SearchCompletionPreferences {
 }
 
 export const searchCompletionAPI = {
+  // Only the text is displayed. Older servers ignore compact and return the full object.
+  getCandidate: (endpoint: string, q: string, signal?: AbortSignal) =>
+    api.get<Pick<InlineCompletionResponse, 'completion'>>('/search-completions/inline', {
+      params: { endpoint, q, compact: 1 }, signal, timeout: 2000,
+    }),
   getInline: (params: { endpoint: string; field?: string; q: string }, signal?: AbortSignal) =>
     api.get<InlineCompletionResponse>('/search-completions/inline', { params, signal, timeout: 2000 }),
   getPreferences: () =>
@@ -1117,8 +1154,8 @@ export interface StorageInfo {
 
 // 公告 API。
 export const announcementAPI = {
-  list: (params?: { skip?: number; limit?: number }) =>
-    api.get<Announcement[]>('/announcements/', { params }),
+  list: (params?: { skip?: number; limit?: number }, options?: ListOptions) =>
+    api.get<Announcement[]>('/announcements/', { params, signal: options?.signal }),
   getPublic: () => api.get<Announcement[]>('/announcements/public'),
   get: (id: number) => api.get<Announcement>(`/announcements/${id}`),
   create: (data: {
@@ -1213,14 +1250,15 @@ export interface InventoryTimelineAPI {
     skip?: number
     limit?: number
     search?: string
-  }) => Promise<{ data: { data: InventoryTimelineItem[]; total: number } }>
+  }, options?: ListOptions) => Promise<{ data: { data: InventoryTimelineItem[]; total: number } }>
 }
 
 export const createInventoryTimelineAPI = (internalCode: string): InventoryTimelineAPI => ({
-  list: async (params) => {
+  list: async (params, options) => {
     const response = await api.get<InventoryTimelineResponse>(
       `/inventory/code/${encodeURIComponent(internalCode)}/timeline`,
       {
+        signal: options?.signal,
         params: {
           skip: params.skip,
           limit: params.limit,
@@ -1251,7 +1289,7 @@ export interface LogsAPI {
 }
 
 // 日志 API 适配器将 FilterTable 的 status_filter 转成日志接口的 category。
-export const createLogsAPI = (token: string): LogsAPI => ({
+export const createLogsAPI = (token: string, onUser?: (user: Pick<LogsResponse, 'user_id' | 'username'>) => void): LogsAPI => ({
   list: async (params) => {
     const payload: {
       token: string
@@ -1275,6 +1313,7 @@ export const createLogsAPI = (token: string): LogsAPI => ({
     const response = await api.post<LogsResponse>('/admin/users/logs/query', payload)
     // 日志响应包含 { user_id, username, data: LogItem[], total }。
     const logsData = response.data
+    if (!params.skip) onUser?.({ user_id: logsData.user_id, username: logsData.username })
     return { data: { data: logsData.data, total: logsData.total } }
   }
 })

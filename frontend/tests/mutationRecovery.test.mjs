@@ -26,7 +26,7 @@ function runtime(handler, options = {}) {
   const module = { exports: {} }
   new Function('require', 'module', 'exports', bundle.outputFiles[0].text)(require, module, module.exports)
   const calls = []
-  const client = axios.create({ timeout: 3000, adapter: async config => {
+  const client = axios.create({ timeout: 6000, adapter: async config => {
     calls.push(config)
     const value = await handler(config, calls)
     const response = { status: 200, statusText: 'OK', headers: new AxiosHeaders(), ...value, config }
@@ -47,7 +47,7 @@ const isStatus = config => config.url.startsWith('/mutation-operations/')
 const id = config => config.headers.get('Idempotency-Key')
 const payload = { name: 'ethanol', quantity: 2 }
 
-for (const path of ['/reagent-orders', '/common-shelf/groups/example/add-bottles', '/common-shelf/groups/example/remove-one']) {
+for (const path of ['/reagent-orders', '/consumable-orders/', '/common-shelf/groups/example/add-bottles', '/common-shelf/groups/example/remove-one']) {
 test(`different drafts for ${path} keep separate operations and restore their own results`, async () => {
   let finished = false
   const writes = []
@@ -82,6 +82,21 @@ test('a timed-out write remains pending until its original successful response i
   assert.deepEqual(response.data, { id: 42 })
   assert.equal(app.calls.filter(config => !isStatus(config)).length, 1)
   assert.equal(app.notices.length, 0)
+})
+
+test('uses two-second status requests and a six-second write deadline by default', async () => {
+  let writeConfig
+  const app = runtime(config => {
+    if (isStatus(config)) return completed({ id: 42 })
+    writeConfig = config
+    return timeout(config)
+  })
+
+  const response = await app.client.post('/reagent-orders/', payload)
+
+  assert.deepEqual(response.data, { id: 42 })
+  assert.ok(writeConfig.timeout > 5900 && writeConfig.timeout <= 6000)
+  assert.equal(app.calls.find(isStatus).timeout, 2000)
 })
 
 test('a missing operation is only resent on user retry, using exactly the original operation ID', async () => {
@@ -430,7 +445,10 @@ for (const duration of [0, 800]) {
       starts.push(Date.now() - 13000)
       if (duration) await new Promise(resolve => setTimeout(resolve, duration))
       return { data: { state: 'committed' } }
-    }, { wait: milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)) })
+    }, {
+      foregroundMs: 3000,
+      wait: milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
+    })
     const submit = assert.rejects(app.client.post('/reagent-orders', payload), /获取提交结果超时/)
     await new Promise(resolve => setImmediate(resolve))
     context.mock.timers.tick(3000)
@@ -474,7 +492,7 @@ test('a status-query timeout cannot suppress confirmation of a later write withi
     if (++writes === 1) return timeout(config)
     return { status: 500, data: { detail: 'response lost after commit' } }
   }, {
-    foregroundMs: 1500,
+    foregroundMs: 3000,
     wait: milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds)),
   })
   await assert.rejects(app.client.post('/reagent-orders', payload), /获取提交结果超时/)
@@ -487,7 +505,7 @@ test('a status-query timeout cannot suppress confirmation of a later write withi
     response => ({ response }), error => ({ error }),
   )
   await new Promise(resolve => setImmediate(resolve))
-  context.mock.timers.tick(1000)
+  context.mock.timers.tick(2000)
   await new Promise(resolve => setImmediate(resolve))
   context.mock.timers.tick(250)
   await new Promise(resolve => setImmediate(resolve))

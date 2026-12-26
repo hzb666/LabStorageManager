@@ -122,6 +122,11 @@ let bootstrapInFlight: Promise<void> | null = null
 let logoutInFlight: Promise<void> | null = null
 let authFlowEpoch = 0
 
+/** 只用于隔离不同认证流程中的在途请求，不持久化。 */
+export function getAuthFlowEpoch(): number {
+  return authFlowEpoch
+}
+
 export const useAuthStore = create<AuthState>()(
   persist(
     (set, get) => {
