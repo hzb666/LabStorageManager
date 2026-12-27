@@ -7,7 +7,49 @@ importScripts('../shared/site-config.js');
 
 const CART_IMPORT_PATH = '/cart-import';
 const IMPORT_BRIDGE_FILE = 'content/import-bridge.js';
+const CART_TAB_ACTIVITY_STORAGE_KEY = 'cart_tab_activity_by_id';
 const cartTabActivityById = Object.create(null);
+
+function getSessionStorageArea() {
+  return chrome.storage?.session || null;
+}
+
+async function hydrateCartTabActivity() {
+  const sessionStorage = getSessionStorageArea();
+  if (!sessionStorage?.get) {
+    return;
+  }
+  try {
+    const stored = await sessionStorage.get([CART_TAB_ACTIVITY_STORAGE_KEY]);
+    const rawMap = stored?.[CART_TAB_ACTIVITY_STORAGE_KEY];
+    if (!rawMap || typeof rawMap !== 'object') {
+      return;
+    }
+    for (const [tabId, ts] of Object.entries(rawMap)) {
+      const existing = Number(cartTabActivityById[tabId] || 0);
+      const next = Number(ts || 0);
+      if (Number.isFinite(next) && next > existing) {
+        cartTabActivityById[tabId] = next;
+      }
+    }
+  } catch (error) {
+    console.warn('[Background] 读取购物车标签活跃时间失败:', error);
+  }
+}
+
+function persistCartTabActivity() {
+  const sessionStorage = getSessionStorageArea();
+  if (!sessionStorage?.set) {
+    return;
+  }
+  const snapshot = {};
+  for (const [tabId, ts] of Object.entries(cartTabActivityById)) {
+    snapshot[tabId] = ts;
+  }
+  Promise.resolve(sessionStorage.set({ [CART_TAB_ACTIVITY_STORAGE_KEY]: snapshot })).catch((error) => {
+    console.warn('[Background] 持久化购物车标签活跃时间失败:', error);
+  });
+}
 
 const { isCartPageUrl, selectPreferredCartTab } = globalThis.CartTabSelection;
 const {
@@ -47,11 +89,13 @@ function trackCartTabActivity(details) {
     }
 
     cartTabActivityById[details.tabId] = Date.now();
+    persistCartTabActivity();
   });
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   delete cartTabActivityById[tabId];
+  persistCartTabActivity();
 });
 
 function isSystemCartImportUrl(url) {
@@ -78,8 +122,10 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.url) {
     if (isCartPageUrl(changeInfo.url)) {
       cartTabActivityById[tabId] = Date.now();
-    } else {
+      persistCartTabActivity();
+    } else if (tabId in cartTabActivityById) {
       delete cartTabActivityById[tabId];
+      persistCartTabActivity();
     }
   }
 
@@ -110,6 +156,7 @@ function syncCartRequestTracking() {
 }
 
 async function resolveCartTab() {
+  await hydrateCartTabActivity();
   const tabs = await chrome.tabs.query({ url: buildSiteUrlPattern(DEFAULT_SYSTEM_CONFIG.reagentSiteUrl) });
   return selectPreferredCartTab(tabs, cartTabActivityById);
 }

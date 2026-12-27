@@ -265,7 +265,10 @@ async function fetchProductDetail(detailUrl) {
   const controller = new AbortController();
   const timerId = globalThis.setTimeout(() => controller.abort(), DETAIL_REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(detailUrl, { signal: controller.signal });
+    const response = await fetch(detailUrl, {
+      signal: controller.signal,
+      credentials: 'include',
+    });
     if (!response.ok) {
       return createBasicItem('', 'http_error');
     }
@@ -524,7 +527,8 @@ async function getSystemTheme() {
     });
 
     if (selectedItems.length === 0) {
-      alert('请至少选择一个商品');
+      previewResult.className = 'message message-error show';
+      previewResult.textContent = '请至少选择一个商品';
       return;
     }
 

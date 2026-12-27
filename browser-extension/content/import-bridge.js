@@ -60,13 +60,31 @@
       return;
     }
 
+    if (batchId && payload.batch_id && payload.batch_id !== batchId) {
+      console.warn('[ImportBridge] 批次 ID 不匹配，跳过写入', {
+        expected: batchId,
+        actual: payload.batch_id,
+      });
+      return;
+    }
+
+    const targetBatchId = payload.batch_id || batchId || '';
+    if (
+      targetBatchId
+      && globalThis.__lsmImportBridgeHandledBatchId__ === targetBatchId
+    ) {
+      return;
+    }
+
     try {
       localStorage.setItem(PAGE_STORAGE_KEY, JSON.stringify(payload));
+      globalThis.__lsmImportBridgeHandledBatchId__ = targetBatchId;
+      chrome.storage.local.remove([EXT_STORAGE_KEY]);
       globalThis.postMessage(
         {
           source: 'lab-storage-extension',
           type: 'IMPORT_BATCH_READY',
-          batch_id: payload.batch_id || batchId || '',
+          batch_id: targetBatchId,
           storage_key: PAGE_STORAGE_KEY,
         },
         globalThis.location.origin

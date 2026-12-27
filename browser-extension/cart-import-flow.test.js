@@ -376,3 +376,131 @@ test('background no longer exposes the full-detail cart entry point', async () =
   assert.equal(response.success, false);
   await new Promise(setImmediate);
 });
+
+test('popup detail fetches include credentials', async () => {
+  const harness = await popupHarness(basicItems.slice(0, 1));
+  const seenOptions = [];
+  harness.context.fetch = async (_url, options) => {
+    seenOptions.push(options);
+    return { ok: true, text: async () => '<html>No detail fields</html>' };
+  };
+  await harness.click(harness.elements.fetchBtn);
+  await harness.click(harness.elements.importBtn);
+  assert.equal(seenOptions.length, 1);
+  assert.equal(seenOptions[0].credentials, 'include');
+});
+
+test('import bridge rejects mismatched batch, runs once per batch, and consumes extension storage', () => {
+  const script = fs.readFileSync(path.join(__dirname, 'content/import-bridge.js'), 'utf8');
+  const nowIso = new Date().toISOString();
+  const makeContext = (search, extStore) => {
+    const pageStore = new Map();
+    const messages = [];
+    const removed = [];
+    const ctx = vm.createContext({
+      console: { warn() {}, error() {} },
+      URLSearchParams,
+      location: { search, origin: 'https://inventory.example' },
+      postMessage: (msg, origin) => messages.push({ msg, origin }),
+      localStorage: {
+        getItem: (k) => pageStore.get(k) ?? null,
+        setItem: (k, v) => pageStore.set(k, v),
+        removeItem: (k) => pageStore.delete(k),
+      },
+      chrome: {
+        storage: {
+          local: {
+            get: (_keys, cb) => cb({ import_batch_latest: extStore.value }),
+            remove: (keys) => {
+              removed.push(...keys);
+              if (keys.includes('import_batch_latest')) extStore.value = undefined;
+            },
+          },
+        },
+      },
+    });
+    return { ctx, pageStore, messages, removed };
+  };
+
+  // Mismatched batch_id must be ignored without writing localStorage or deleting extension storage.
+  const extMismatch = { value: { batch_id: 'batch-new', created_at: nowIso, items: [] } };
+  const mismatch = makeContext('?import=true&batch_id=batch-old', extMismatch);
+  vm.runInContext(script, mismatch.ctx);
+  assert.equal(mismatch.pageStore.has('cart_import_batch_latest'), false);
+  assert.equal(mismatch.messages.length, 0);
+  assert.equal(mismatch.removed.length, 0);
+
+  // Double execution on same window writes & posts once, and clears extension storage.
+  const extMatch = { value: { batch_id: 'batch-1', created_at: nowIso, items: [{ id: 1 }] } };
+  const match = makeContext('?import=true&batch_id=batch-1', extMatch);
+  vm.runInContext(script, match.ctx);
+  vm.runInContext(script, match.ctx);
+  assert.equal(match.pageStore.has('cart_import_batch_latest'), true);
+  assert.equal(match.messages.length, 1);
+  assert.equal(match.messages[0].msg.batch_id, 'batch-1');
+  assert.deepEqual(match.removed, ['import_batch_latest']);
+});
+
+test('service worker persists and hydrates cart tab activity via chrome.storage.session', async () => {
+  const sessionStore = new Map();
+  const swScript = fs.readFileSync(path.join(__dirname, 'background/service-worker.js'), 'utf8');
+  const event = { addListener() {}, hasListener: () => false, removeListener() {} };
+
+  function bootWorker() {
+    let messageListener;
+    let webRequestListener;
+    const context = vm.createContext({
+      console, URL, Date, Number, Object, Promise, importScripts() {},
+      CartTabSelection: require('./background/cart-tab-selection.js'),
+      ExtensionSiteConfig: {
+        DEFAULT_SYSTEM_CONFIG: { systemUrl: 'https://inventory.example', reagentSiteUrl: 'https://reagent.example' },
+        buildSiteUrlPattern: (origin) => `${origin}/*`,
+      },
+      chrome: {
+        runtime: {
+          lastError: null,
+          onMessage: { addListener: (cb) => { messageListener = cb; } },
+        },
+        tabs: {
+          onRemoved: event,
+          onUpdated: event,
+          get: (tabId, cb) => cb({ id: tabId, url: 'https://reagent.example/Front.aspx?page=gwc' }),
+          query: async () => [
+            { id: 1, url: 'https://reagent.example/Front.aspx?page=gwc', active: false, lastAccessed: 10 },
+            { id: 2, url: 'https://reagent.example/Front.aspx?page=gwc', active: false, lastAccessed: 20 },
+          ],
+        },
+        webRequest: {
+          onBeforeRequest: {
+            addListener: (cb) => { webRequestListener = cb; },
+            hasListener: () => false,
+            removeListener() {},
+          },
+        },
+        storage: {
+          session: {
+            get: async (keys) => Object.fromEntries(keys.map((k) => [k, sessionStore.get(k)])),
+            set: async (data) => {
+              for (const [k, v] of Object.entries(data)) sessionStore.set(k, v);
+            },
+          },
+        },
+      },
+    });
+    vm.runInContext(swScript, context);
+    return { messageListener, webRequestListener };
+  }
+
+  const first = bootWorker();
+  first.webRequestListener({ tabId: 1 });
+  await new Promise(setImmediate);
+  assert.ok(sessionStore.get('cart_tab_activity_by_id')?.['1'] > 0);
+
+  // Simulate MV3 worker restart with a fresh context and preserved session storage.
+  const second = bootWorker();
+  const resolved = await new Promise((resolve) => {
+    second.messageListener({ type: 'RESOLVE_CART_TAB' }, {}, resolve);
+  });
+  assert.equal(resolved.success, true);
+  assert.equal(resolved.tab.id, 1);
+});

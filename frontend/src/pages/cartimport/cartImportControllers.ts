@@ -585,15 +585,20 @@ export function useCartImportBatchController() {
   const [submittedIds, setSubmittedIds] = useState<Set<number>>(new Set());
   const [loading, setLoading] = useState(true);
   const [mobileListOpen, setMobileListOpen] = useState(false);
+  const hasLoadedBatchRef = useRef(false);
   const currentItem = items[currentIndex] ?? null;
 
   const loadBatchFromStorage = useCallback(() => {
+    if (hasLoadedBatchRef.current) {
+      return true;
+    }
     const result = readCartImportBatchFromStorage(
       batchId,
       importFlag,
       cartImportDraftDefaults,
     );
     if (result.type === "loaded") {
+      hasLoadedBatchRef.current = true;
       setItems(result.items);
       setCurrentIndex(0);
       setLoading(false);
@@ -601,6 +606,7 @@ export function useCartImportBatchController() {
     }
 
     if (result.type === "redirect") {
+      hasLoadedBatchRef.current = true;
       if (result.clearStorage) {
         clearCartImportBatchStorage();
       }
@@ -622,6 +628,7 @@ export function useCartImportBatchController() {
   }, []);
 
   useEffect(() => {
+    hasLoadedBatchRef.current = false;
     let retryTimer: ReturnType<typeof globalThis.setInterval> | undefined;
     const initialLoadTimer = globalThis.setTimeout(() => {
       if (loadBatchFromStorage()) {
@@ -646,13 +653,16 @@ export function useCartImportBatchController() {
       if (event.origin !== globalThis.location.origin) {
         return;
       }
-      // 插件有时晚于页面初始化写入批次，收到 ready 消息后再补一次拉取。
-      const data = event.data as { source?: string; type?: string };
+      // 插件有时晚于页面初始化写入批次；仅在尚未加载且批次匹配时拉取，避免覆盖用户草稿。
+      const data = event.data as { source?: string; type?: string; batch_id?: string };
       if (
         data?.source === "lab-storage-extension" &&
-        data.type === "IMPORT_BATCH_READY"
+        data.type === "IMPORT_BATCH_READY" &&
+        (!data.batch_id || !batchId || data.batch_id === batchId)
       ) {
-        loadBatchFromStorage();
+        if (loadBatchFromStorage() && retryTimer) {
+          globalThis.clearInterval(retryTimer);
+        }
       }
     };
 
@@ -664,7 +674,7 @@ export function useCartImportBatchController() {
       }
       globalThis.removeEventListener("message", handleBatchMessage);
     };
-  }, [loadBatchFromStorage, navigate]);
+  }, [batchId, importFlag, loadBatchFromStorage, navigate]);
 
   return {
     currentUser,
