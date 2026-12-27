@@ -424,5 +424,85 @@ class CLIEnumConsistencyTests(unittest.TestCase):
         )
 
 
+class CLIHardeningTests(unittest.TestCase):
+    def test_save_config_and_clear_auth_data_write_atomically(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        from lsm_cli import config as cli_config
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            config_path = Path(tmp_dir) / "cli.json"
+            with patch.object(cli_config, "get_config_path", return_value=config_path):
+                cli_config.save_config(
+                    {
+                        "base_url": "http://127.0.0.1:8000/api",
+                        "access_token": "tok-123",
+                        "token_type": "bearer",
+                        "user": {"id": 1},
+                    }
+                )
+                self.assertEqual(list(Path(tmp_dir).glob("*.tmp")), [])
+                loaded = cli_config.load_config()
+                self.assertEqual(loaded["access_token"], "tok-123")
+
+                cli_config.clear_auth_data()
+                self.assertEqual(list(Path(tmp_dir).glob("*.tmp")), [])
+                cleared = cli_config.load_config()
+                self.assertNotIn("access_token", cleared)
+                self.assertEqual(cleared["base_url"], "http://127.0.0.1:8000/api")
+
+    def test_format_api_path_encodes_special_characters(self) -> None:
+        import argparse
+
+        from lsm_cli.main import _format_api_path
+
+        args = argparse.Namespace(
+            inventory_id=42,
+            internal_code="A/B #1?x=2",
+        )
+        self.assertEqual(
+            _format_api_path("/inventory/{inventory_id}", args),
+            "/inventory/42",
+        )
+        self.assertEqual(
+            _format_api_path("/inventory/code/{internal_code}", args),
+            "/inventory/code/A%2FB%20%231%3Fx%3D2",
+        )
+
+    def test_maintenance_middleware_blocks_cli_jwt_without_cli_headers(self) -> None:
+        import asyncio
+
+        from starlette.requests import Request
+        from starlette.responses import JSONResponse
+
+        from app.core import read_only
+
+        async def ok_next(_request):
+            return JSONResponse({"ok": True})
+
+        req = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/api/inventory/",
+                "headers": [(b"authorization", b"Bearer cli-jwt-token")],
+                "query_string": b"",
+            }
+        )
+        with (
+            patch.object(read_only.settings, "maintenance_mode", "on"),
+            patch.object(read_only, "decode_token_cached_fast", return_value=None),
+            patch.object(read_only, "decode_token", return_value={"client": "cli"}),
+        ):
+            response = asyncio.run(read_only.inventory_read_only_middleware(req, ok_next))
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            json.loads(response.body.decode("utf-8"))["code"],
+            read_only.CLI_MAINTENANCE_CODE,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +10,21 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8000/api"
 CONFIG_DIR_NAME = "LabStorageManager"
 CONFIG_FILE_NAME = "cli.json"
 FALLBACK_FILE_NAME = ".labstoragemanager-cli.json"
+
+
+def _write_config_atomic(path: Path, data: dict[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    content = json.dumps(data, ensure_ascii=False, indent=2)
+    try:
+        temp_path.write_text(content, encoding="utf-8")
+        if os.name != "nt":
+            temp_path.chmod(0o600)
+        temp_path.replace(path)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+    return path
 
 
 def get_config_path() -> Path:
@@ -30,10 +46,7 @@ def load_config() -> dict[str, Any]:
 
 
 def save_config(data: dict[str, Any]) -> Path:
-    path = get_config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    return path
+    return _write_config_atomic(get_config_path(), data)
 
 
 def clear_config() -> Path:
@@ -50,6 +63,4 @@ def clear_auth_data() -> Path:
     config.pop("access_token", None)
     config.pop("token_type", None)
     config.pop("user", None)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
-    return path
+    return _write_config_atomic(path, config)

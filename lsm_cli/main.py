@@ -7,6 +7,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from lsm_cli import __version__ as CLI_VERSION
 from lsm_cli.client import (
@@ -292,16 +293,24 @@ def _handle_list_command(args: argparse.Namespace, path: str) -> None:
     succeed(data)
 
 
+def _format_api_path(template: str, args: argparse.Namespace) -> str:
+    encoded_values = {
+        key: value if isinstance(value, int) and not isinstance(value, bool) else quote(str(value), safe="")
+        for key, value in vars(args).items()
+    }
+    return template.format(**encoded_values)
+
+
 def _handle_get_command(args: argparse.Namespace, path: str) -> None:
     client = _client_from_args(args)
-    succeed(client.request("GET", path.format(**vars(args))))
+    succeed(client.request("GET", _format_api_path(path, args)))
 
 
 def _handle_post_command(args: argparse.Namespace, path: str, *, payload_required: bool = False) -> None:
     client = _client_from_args(args)
     payload = load_json_payload(args.data_json, args.data_file, required=payload_required)
     params = parse_key_value_pairs(getattr(args, "param", []))
-    succeed(client.request("POST", path.format(**vars(args)), params=params, json_body=payload))
+    succeed(client.request("POST", _format_api_path(path, args), params=params, json_body=payload))
 
 
 def _handle_update_check(args: argparse.Namespace) -> None:
@@ -353,7 +362,7 @@ def _handle_update(args: argparse.Namespace) -> None:
 def _handle_put_command(args: argparse.Namespace, path: str, *, payload_required: bool = False) -> None:
     client = _client_from_args(args)
     payload = load_json_payload(args.data_json, args.data_file, required=payload_required)
-    succeed(client.request("PUT", path.format(**vars(args)), json_body=payload))
+    succeed(client.request("PUT", _format_api_path(path, args), json_body=payload))
 
 
 def _parse_bool_arg(raw_value: str) -> bool:
@@ -777,10 +786,11 @@ def _build_common_shelf_add_bottles_payload(args: argparse.Namespace) -> dict[st
 def _handle_common_shelf_add_bottles(args: argparse.Namespace) -> None:
     client = _client_from_args(args)
     payload = _build_common_shelf_add_bottles_payload(args)
+    encoded_key = quote(str(args.group_key), safe="")
     _request_with_payload(
         client=client,
         method="POST",
-        path=f"/common-shelf/groups/{args.group_key}/add-bottles",
+        path=f"/common-shelf/groups/{encoded_key}/add-bottles",
         json_body=payload,
     )
 
@@ -828,10 +838,11 @@ def _build_common_shelf_remove_one_payload(args: argparse.Namespace) -> dict[str
 def _handle_common_shelf_remove_one(args: argparse.Namespace) -> None:
     client = _client_from_args(args)
     payload = _build_common_shelf_remove_one_payload(args)
+    encoded_key = quote(str(args.group_key), safe="")
     _request_with_payload(
         client=client,
         method="POST",
-        path=f"/common-shelf/groups/{args.group_key}/remove-one",
+        path=f"/common-shelf/groups/{encoded_key}/remove-one",
         json_body=payload,
     )
 
