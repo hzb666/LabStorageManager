@@ -22,19 +22,16 @@ const codeSplittingGroups = [
   {
     name: 'vendor-react',
     priority: 20,
-    includeDependenciesRecursively: false,
     test: buildPackageGroupTest(['react', 'react-dom', 'scheduler', 'react-router', 'react-router-dom']),
   },
   {
     name: 'vendor-query',
     priority: 15,
-    includeDependenciesRecursively: false,
     test: buildPackageGroupTest(['@tanstack/react-query', '@tanstack/query-core']),
   },
   {
     name: 'vendor-table',
     priority: 15,
-    includeDependenciesRecursively: false,
     test: buildPackageGroupTest([
       '@tanstack/react-table',
       '@tanstack/table-core',
@@ -45,50 +42,32 @@ const codeSplittingGroups = [
   {
     name: 'vendor-ui',
     priority: 10,
-    includeDependenciesRecursively: false,
     test: buildPackageGroupTest(['lucide-react', 'clsx', 'tailwind-merge', 'class-variance-authority']),
   },
   {
     name: 'vendor-form',
     priority: 10,
-    includeDependenciesRecursively: false,
     test: buildPackageGroupTest(['react-hook-form', '@hookform/resolvers', 'valibot']),
   },
   {
     name: 'vendor-utils',
     priority: 10,
-    includeDependenciesRecursively: false,
     test: buildPackageGroupTest(['axios', 'dayjs', 'zustand']),
   },
   {
     name: 'vendor-radix',
     priority: 10,
-    includeDependenciesRecursively: false,
     test: buildScopeGroupTest(['@radix-ui', '@floating-ui']),
   },
   {
     name: 'vendor-pinyin',
     priority: 10,
-    includeDependenciesRecursively: false,
     test: buildPackageGroupTest(['pinyin-pro']),
   },
   {
     name: 'vendor-sentry',
     priority: 10,
-    includeDependenciesRecursively: false,
     test: buildScopeGroupTest(['@sentry']),
-  },
-  {
-    name: 'vendor-rdkit',
-    priority: 10,
-    includeDependenciesRecursively: false,
-    test: buildPackageGroupTest(['@rdkit/rdkit']),
-  },
-  {
-    name: 'vendor-ketcher',
-    priority: 10,
-    includeDependenciesRecursively: false,
-    test: buildPackageGroupTest(['ketcher-react', 'ketcher-core']),
   },
 ]
 
@@ -236,9 +215,8 @@ export default defineConfig({
         pluginTimings: false,
       },
       output: {
-        // 手动分割代码块（关闭递归吸入依赖，避免 React 等基础库被卷入 Ketcher 分包）
+        // 手动分割基础依赖代码块（Ketcher / RDKit 保持按需自动分包，避免与业务分包形成循环引用）
         codeSplitting: {
-          includeDependenciesRecursively: false,
           groups: codeSplittingGroups,
         },
       },
