@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
-import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -26,6 +25,7 @@ from app.services.structure_cache_repo import StructureCacheWrite, upsert_struct
 from app.services.structure_resolution_jobs import (
     claim_due_resolution_jobs,
     enqueue_structure_resolution_job,
+    renew_claimed_resolution_job_lease,
 )
 from app.services.structure_resolution_scheduler import (
     StructureResolutionScheduler,
@@ -44,7 +44,7 @@ class _TimedNotFoundClient:
         return None
 
     async def get(self, url: str) -> httpx.Response:
-        self.request_times.append(time.perf_counter())
+        self.request_times.append(asyncio.get_running_loop().time())
         request = httpx.Request("GET", url)
         return httpx.Response(status_code=404, request=request)
 
@@ -148,26 +148,38 @@ class StructureResolutionSchedulerTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(db.get(app.models.StructureIndexChange, 1))
 
     async def test_long_attempt_renews_lease_and_cannot_be_claimed_twice(self) -> None:
-        now = get_utc_now()
+        initial_now = get_utc_now() - timedelta(seconds=1)
         with Session(self.engine) as db:
             enqueue_structure_resolution_job(
                 db,
                 "64-17-5",
                 trigger_reason="inventory_create",
-                now=now,
+                now=initial_now,
             )
             db.commit()
         duplicate_claims = []
+        renewal_count = 0
+        renewed_twice = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def _tracked_renew(*args, **kwargs) -> bool:
+            nonlocal renewal_count
+            renewed = renew_claimed_resolution_job_lease(*args, **kwargs)
+            if renewed:
+                renewal_count += 1
+                if renewal_count >= 2:
+                    loop.call_soon_threadsafe(renewed_twice.set)
+            return renewed
 
         async def _slow_resolution(cas_number: str, **_kwargs):
-            await asyncio.sleep(0.18)
+            await asyncio.wait_for(renewed_twice.wait(), timeout=2.0)
             duplicate_claims.extend(
                 await asyncio.to_thread(
                     claim_due_resolution_jobs,
                     self.engine,
-                    now=get_utc_now(),
+                    now=initial_now + timedelta(seconds=0.5),
                     batch_size=1,
-                    lease_seconds=0.1,
+                    lease_seconds=0.45,
                     max_attempts=4,
                 )
             )
@@ -183,18 +195,22 @@ class StructureResolutionSchedulerTest(unittest.IsolatedAsyncioTestCase):
         with (
             patch("app.services.structure_resolution_scheduler.engine", self.engine),
             patch(
+                "app.services.structure_resolution_scheduler.renew_claimed_resolution_job_lease",
+                side_effect=_tracked_renew,
+            ),
+            patch(
                 "app.services.structure_resolution_scheduler._resolve_once",
                 side_effect=_slow_resolution,
             ),
             patch(
                 "app.services.structure_resolution_scheduler.settings."
                 "chem_resolution_job_lease_seconds",
-                0.1,
+                0.45,
             ),
             patch(
                 "app.services.structure_resolution_scheduler.settings."
                 "chem_resolution_job_attempt_timeout_seconds",
-                1.0,
+                5.0,
             ),
             patch(
                 "app.services.structure_resolution_scheduler.settings."
@@ -202,8 +218,9 @@ class StructureResolutionSchedulerTest(unittest.IsolatedAsyncioTestCase):
                 1,
             ),
         ):
-            processed = await scheduler.run_once(now=now)
+            processed = await scheduler.run_once(now=initial_now)
 
+        self.assertGreaterEqual(renewal_count, 2)
         self.assertEqual(1, processed)
         self.assertEqual([], duplicate_claims)
         with Session(self.engine) as db:
@@ -286,28 +303,37 @@ class StructureResolutionSchedulerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_idle_scheduler_waits_for_notification_without_polling(self) -> None:
         scheduler = StructureResolutionScheduler()
-        second_cycle = asyncio.Event()
-        cycle_count = 0
+        first_wait_entered = asyncio.Event()
+        second_wait_entered = asyncio.Event()
+        wait_count = 0
+        original_wait_for_wakeup = scheduler._wait_for_wakeup
 
-        async def _run_cycle(*, now=None) -> int:
-            nonlocal cycle_count
-            cycle_count += 1
-            if cycle_count == 2:
-                second_cycle.set()
-            return 0
+        async def _tracked_wait(timeout_seconds: float | None) -> bool:
+            nonlocal wait_count
+            wait_count += 1
+            if wait_count == 1:
+                first_wait_entered.set()
+            elif wait_count == 2:
+                second_wait_entered.set()
+            return await original_wait_for_wakeup(timeout_seconds)
 
-        run_once = AsyncMock(side_effect=_run_cycle)
+        run_once = AsyncMock(return_value=0)
         next_due = Mock(return_value=None)
         with (
             patch("app.services.structure_resolution_scheduler.engine", self.engine),
+            patch("app.services.structure_resolution_scheduler._scheduler_enabled", return_value=True),
             patch.object(StructureResolutionScheduler, "run_once", run_once),
             patch("app.services.structure_resolution_scheduler._get_next_due_at", next_due),
+            patch.object(scheduler, "_wait_for_wakeup", side_effect=_tracked_wait),
         ):
             scheduler.start()
-            await asyncio.sleep(0.05)
+            await asyncio.wait_for(first_wait_entered.wait(), timeout=2.0)
+            self.assertEqual(1, run_once.await_count)
+            self.assertEqual(1, next_due.call_count)
+            await asyncio.sleep(0.03)
             self.assertEqual(1, run_once.await_count)
             scheduler.notify()
-            await asyncio.wait_for(second_cycle.wait(), timeout=1)
+            await asyncio.wait_for(second_wait_entered.wait(), timeout=2.0)
             await scheduler.stop()
 
         self.assertEqual(2, run_once.await_count)
@@ -328,31 +354,32 @@ class StructureResolutionSchedulerTest(unittest.IsolatedAsyncioTestCase):
             patch.object(scheduler, "run_once", side_effect=_blocked_cycle),
         ):
             scheduler.start()
-            await asyncio.wait_for(cycle_started.wait(), timeout=1)
-            await asyncio.wait_for(scheduler.stop(), timeout=0.5)
+            await asyncio.wait_for(cycle_started.wait(), timeout=2.0)
+            await asyncio.wait_for(scheduler.stop(), timeout=2.0)
 
         self.assertIsNone(scheduler._task)
         self.assertEqual(0, self.engine.pool.checkedout())
 
     async def test_transient_due_query_failure_does_not_kill_scheduler(self) -> None:
         scheduler = StructureResolutionScheduler()
-        second_cycle = asyncio.Event()
-        cycle_count = 0
+        recovered_idle = asyncio.Event()
+        wait_timeouts: list[float | None] = []
+        original_wait_for_wakeup = scheduler._wait_for_wakeup
 
-        async def _run_cycle(*, now=None) -> int:
-            nonlocal cycle_count
-            cycle_count += 1
-            if cycle_count == 2:
-                scheduler._stopping = True
-                second_cycle.set()
-            return 0
+        async def _tracked_wait(timeout_seconds: float | None) -> bool:
+            wait_timeouts.append(timeout_seconds)
+            if len(wait_timeouts) == 2:
+                recovered_idle.set()
+            return await original_wait_for_wakeup(timeout_seconds)
 
+        run_once = AsyncMock(return_value=0)
         next_due = Mock(side_effect=[RuntimeError("database is locked"), None])
         with (
             patch("app.services.structure_resolution_scheduler.engine", self.engine),
             patch("app.services.structure_resolution_scheduler._scheduler_enabled", return_value=True),
-            patch.object(scheduler, "run_once", side_effect=_run_cycle),
+            patch.object(scheduler, "run_once", run_once),
             patch("app.services.structure_resolution_scheduler._get_next_due_at", next_due),
+            patch.object(scheduler, "_wait_for_wakeup", side_effect=_tracked_wait),
             patch(
                 "app.services.structure_resolution_scheduler."
                 "_SCHEDULER_ERROR_RETRY_SECONDS",
@@ -360,11 +387,12 @@ class StructureResolutionSchedulerTest(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             scheduler.start()
-            await asyncio.wait_for(second_cycle.wait(), timeout=1)
+            await asyncio.wait_for(recovered_idle.wait(), timeout=2.0)
             await scheduler.stop()
 
-        self.assertEqual(2, cycle_count)
+        self.assertEqual(2, run_once.await_count)
         self.assertEqual(2, next_due.call_count)
+        self.assertEqual([0.01, None], wait_timeouts)
         self.assertEqual(0, self.engine.pool.checkedout())
 
     async def test_concurrent_jobs_share_pubchem_request_rate_limiter(self) -> None:
@@ -401,7 +429,7 @@ class StructureResolutionSchedulerTest(unittest.IsolatedAsyncioTestCase):
             patch(
                 "app.services.structure_resolution_scheduler.settings."
                 "chem_pubchem_rate_limit_per_second",
-                50.0,
+                25.0,
             ),
             patch(
                 "app.services.structure_resolution_scheduler.settings."
@@ -420,7 +448,7 @@ class StructureResolutionSchedulerTest(unittest.IsolatedAsyncioTestCase):
                 client.request_times[1:],
             )
         ]
-        self.assertTrue(all(gap >= 0.015 for gap in request_gaps), request_gaps)
+        self.assertTrue(all(gap >= 0.025 for gap in request_gaps), request_gaps)
 
     def test_retry_jitter_is_injectable_and_can_be_fixed_to_zero(self) -> None:
         with patch(
