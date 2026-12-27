@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from fastapi import HTTPException
 from sqlalchemy import create_engine, text
@@ -141,7 +142,13 @@ class InventoryListContractsTests(unittest.TestCase):
         )
         SQLModel.metadata.create_all(engine)
         try:
-            with engine.begin() as connection:
+            with (
+                engine.begin() as connection,
+                patch(
+                    "app.core.config.Settings.use_secure_runtime",
+                    return_value=True,
+                ),
+            ):
                 ensure_sqlite_performance_indexes(connection)
                 check_sqlite_schema_consistency(connection)
         finally:

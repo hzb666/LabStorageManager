@@ -3,7 +3,7 @@ from datetime import datetime
 from enum import Enum
 
 from pydantic import ConfigDict, field_validator
-from sqlalchemy import Column, Index, asc, desc
+from sqlalchemy import Column, Index, asc, desc, text
 from sqlalchemy import Enum as SAEnum
 from sqlmodel import Field, SQLModel
 
@@ -108,6 +108,19 @@ class Inventory(InventoryBase, table=True):
             desc("created_at"),
         ),
         Index("ix_inventory_created_by_created_at_id", asc("created_by_id"), desc("created_at"), desc("id")),
+        Index("ix_inventory_status_updated_at", asc("status"), desc("updated_at")),
+        Index(
+            "ix_inventory_status_remaining_percent_updated_at",
+            asc("status"),
+            asc("remaining_percent"),
+            desc("updated_at"),
+        ),
+        Index(
+            "ix_inventory_pending_stockin_created_at",
+            desc("created_at"),
+            desc("id"),
+            sqlite_where=text("storage_location IS NULL AND temporary_keeper_id IS NOT NULL"),
+        ),
     )
 
     id: int | None = Field(default=None, primary_key=True)
@@ -282,6 +295,11 @@ class BorrowLog(SQLModel, table=True):
     __table_args__ = (
         Index("ix_borrowlog_borrower_borrow_time", "borrower_id", "borrow_time"),
         Index("ix_borrowlog_inventory_borrow_time", "inventory_id", "borrow_time"),
+        Index(
+            "ix_borrowlog_return_time",
+            "return_time",
+            sqlite_where=text("return_time IS NOT NULL"),
+        ),
     )
 
     id: int | None = Field(default=None, primary_key=True)

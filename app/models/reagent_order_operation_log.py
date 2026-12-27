@@ -63,6 +63,12 @@ class ReagentOrderOperationLog(SQLModel, table=True):
             "cas_number",
             "created_at",
         ),
+        Index(
+            "ix_reagent_order_op_log_order_action_created",
+            "order_id",
+            "action",
+            "created_at",
+        ),
     )
 
     id: int | None = Field(default=None, primary_key=True)

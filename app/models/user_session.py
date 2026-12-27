@@ -23,7 +23,12 @@ class UserSession(SQLModel, table=True):
         Index("ix_user_sessions_user_device", "user_id", "device_id"),
         Index("ix_user_sessions_user_expires", "user_id", "expires_at"),
         Index("ix_user_sessions_user_ip", "user_id", "ip_address"),
-        Index("ix_user_sessions_expires_at", "expires_at"),
+        Index(
+            "ix_user_sessions_expires_last_active_user",
+            "expires_at",
+            "last_active_at",
+            "user_id",
+        ),
     )
 
     id: int | None = Field(default=None, primary_key=True)

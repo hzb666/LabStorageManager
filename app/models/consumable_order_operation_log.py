@@ -64,6 +64,12 @@ class ConsumableOrderOperationLog(SQLModel, table=True):
             "order_name",
             "created_at",
         ),
+        Index(
+            "ix_consumable_order_op_log_order_action_created",
+            "order_id",
+            "action",
+            "created_at",
+        ),
     )
 
     id: int | None = Field(default=None, primary_key=True)

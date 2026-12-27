@@ -58,6 +58,13 @@ class ConsumableOrder(ConsumableOrderBase, table=True):
         Index("ix_consumable_order_created_at_asc_id_desc", asc("created_at"), desc("id")),
         Index("ix_consumable_order_status_created_at_id", asc("status"), desc("created_at"), desc("id")),
         Index("ix_consumable_order_applicant_created_at_id", asc("applicant_id"), desc("created_at"), desc("id")),
+        Index("ix_consumable_order_status_updated_at", asc("status"), desc("updated_at")),
+        Index(
+            "ix_consumable_order_applicant_status_updated_at",
+            asc("applicant_id"),
+            asc("status"),
+            desc("updated_at"),
+        ),
     )
 
     id: int | None = Field(default=None, primary_key=True)
