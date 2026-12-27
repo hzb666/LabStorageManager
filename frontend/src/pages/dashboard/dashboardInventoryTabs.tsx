@@ -21,7 +21,7 @@ import {
 import { FilterTable, type FilterTableProps } from "@/components/ui/FilterTable";
 import { Label } from "@/components/ui/Label";
 import { LoadingButton } from "@/components/ui/LoadingButton";
-import MoleculeStructure from "@/components/ui/MoleculeStructure";
+import { LazyMoleculeStructure } from "@/components/ui/LazyMoleculeStructure";
 import { MoleculeHoverPreview } from "@/components/ui/MoleculeHoverPreview";
 import { NoteDisplay } from "@/components/ui/NoteDisplay";
 import { QuantityIndicator } from "@/components/ui/QuantityIndicator";
@@ -166,7 +166,7 @@ const BorrowDashboardExpandedRow = React.memo(function BorrowDashboardExpandedRo
   return (
     <div className="p-3 flex flex-col md:flex-row gap-4 border-b border-border">
       <div className="hidden md:block shrink-0">
-        <MoleculeStructure casNumber={toText(merged.cas_number)} width={150} height={100} />
+        <LazyMoleculeStructure casNumber={toText(merged.cas_number)} width={150} height={100} />
       </div>
       <div className="grid grid-cols-2 md:grid-cols-3 md:m-2 gap-x-6 gap-y-2 flex-1">
         <div>英文名称：{toText(merged.english_name) || "-"}</div>
@@ -747,7 +747,14 @@ function createBorrowRealtimeConfig(
       const item = payload.item as Record<string, unknown> | undefined
       const itemId = getBorrowEventItemId(payload, item)
       if (itemId !== null && context.loadedIds.has(itemId)) return true
-      if (managementMode) return true
+      if (managementMode) {
+        return (
+          event.event === 'inventory.borrowed'
+          || event.event === 'inventory.returned'
+          || item?.status === 'borrowed'
+          || item?.borrower_id != null
+        )
+      }
       if (!item || typeof currentUserId !== 'number') return false
       return item.borrower_id === currentUserId || item.last_borrower_id === currentUserId
     },
@@ -1013,7 +1020,7 @@ function PendingStockinExpandedRow({ item }: Readonly<{ item: PendingStockinItem
   return (
     <div className="p-3 flex flex-col md:flex-row gap-4 border-b border-border">
       <div className="hidden md:block shrink-0">
-        <MoleculeStructure casNumber={item.cas_number} width={150} height={100} />
+        <LazyMoleculeStructure casNumber={item.cas_number} width={150} height={100} />
       </div>
       <div className="grid grid-cols-2 md:grid-cols-3 md:m-2 gap-x-6 gap-y-2 flex-1">
         <div className="col-span-2">英文名称：{item.english_name || '-'}</div>
@@ -1259,7 +1266,7 @@ export function DashboardStockinTab({
             }
 
             if (managementMode) {
-              return true
+              return Boolean(item && !item.storage_location && item.temporary_keeper_id != null)
             }
 
             if (!item || typeof currentUser?.id !== 'number') {

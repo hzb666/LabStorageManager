@@ -32,7 +32,7 @@ import { Button } from '@/components/ui/Button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/Dialog'
 import { FilterTable } from '@/components/ui/FilterTable'
 import { LoadingButton } from '@/components/ui/LoadingButton'
-import { MoleculeStructure } from '@/components/ui/MoleculeStructure'
+import { LazyMoleculeStructure } from '@/components/ui/LazyMoleculeStructure'
 import { useExportDownload } from '@/hooks/useExportDownload'
 import type { FilterAPI, FilterOption } from '@/hooks/useTableState'
 import { UserRoles } from '@/lib/constants'
@@ -436,7 +436,7 @@ function CommonShelfExpandedRow({ item }: Readonly<{ item: CommonShelfGroup }>) 
   return (
     <div className="flex min-h-[124px] flex-col gap-4 border-b border-border p-3 md:flex-row">
       <div className="hidden shrink-0 md:block">
-        <MoleculeStructure casNumber={item.group.cas_number} width={150} height={100} />
+        <LazyMoleculeStructure casNumber={item.group.cas_number} width={150} height={100} />
       </div>
       <div className="grid flex-1 grid-cols-1 gap-x-6 gap-y-2 md:m-2 md:grid-cols-2">
         <div className="break-words">英文名称：{item.display.english_name || '-'}</div>
@@ -1602,7 +1602,6 @@ export function CommonShelfPage() {
         realtime={{
           room: 'common_shelf',
           eventTypes: COMMON_SHELF_SSE_EVENTS,
-          moveUpdatedRowToStartWhenUnsorted: true,
           onRefresh: refreshCommonShelf,
         }}
         customColumns={columns}

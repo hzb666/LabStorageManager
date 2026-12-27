@@ -115,35 +115,15 @@ function useResetRoomTracking(args: {
 }
 
 function buildEventsUrl(args: {
-  lastSeqByRoom: Record<string, number>
   roomsKey: string
   summaryOnly: boolean
 }): string {
-  const { lastSeqByRoom, roomsKey, summaryOnly } = args
+  const { roomsKey, summaryOnly } = args
   const base = getApiBaseUrl().replace(/\/$/, '')
   const qs = new URLSearchParams({ rooms: roomsKey })
   if (summaryOnly) qs.set('view', 'summary')
 
-  if (Object.keys(lastSeqByRoom).length > 0) {
-    qs.set('last_seq_by_room', JSON.stringify(lastSeqByRoom))
-  }
-
   return `${base}/events?${qs.toString()}`
-}
-
-function buildLastSeqSnapshot(args: {
-  lastSeqByRoomRef: RefObject<Record<string, number>>
-  stableRooms: string[]
-}): Record<string, number> {
-  const { lastSeqByRoomRef, stableRooms } = args
-
-  return stableRooms.reduce<Record<string, number>>((snapshot, room) => {
-    const seq = lastSeqByRoomRef.current[room] ?? 0
-    if (seq > 0) {
-      snapshot[room] = seq
-    }
-    return snapshot
-  }, {})
 }
 
 function processSeqByConnection(args: {
@@ -496,11 +476,8 @@ export function useSSE({
     if (!roomsKey) {
       return
     }
+    // 重连统一通过 onReconnect/stale 触发快照刷新，不再请求旧事件回放以免重复执行 handler。
     const eventsUrl = buildEventsUrl({
-      lastSeqByRoom: buildLastSeqSnapshot({
-        lastSeqByRoomRef,
-        stableRooms,
-      }),
       roomsKey,
       summaryOnly,
     })

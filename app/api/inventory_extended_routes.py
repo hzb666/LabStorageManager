@@ -1094,6 +1094,12 @@ def _register_import_routes(
             )
             if result["success"] and result["created"] > 0:
                 _clear_inventory_cache(search_cache, list_cache_prefix)
+                sse_manager.schedule_broadcast(
+                    background_tasks,
+                    SSERoom.INVENTORY,
+                    SSEEventType.INVENTORY_CREATED,
+                    {"batch": True, "created": int(result["created"])},
+                )
                 for cas_number in result.get("created_cas_numbers", []):
                     enqueue_structure_cache_resolution(
                         background_tasks,

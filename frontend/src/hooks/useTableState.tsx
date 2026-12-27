@@ -103,6 +103,7 @@ export interface UseTableStateReturn {
   resetExpanded: () => void
   data: unknown[]
   total: number
+  dataUpdatedAt: number
   isLoading: boolean
   isFetching: boolean
   isError: boolean
@@ -148,6 +149,7 @@ type FilterStateOptions = {
 type TableQueryState = {
   data: unknown[]
   total: number
+  dataUpdatedAt: number
   isLoading: boolean
   isFetching: boolean
   isError: boolean
@@ -555,6 +557,7 @@ function useTableQueryData(args: {
 
   const {
     data: allData,
+    dataUpdatedAt,
     isLoading,
     isFetching,
     isFetchingNextPage,
@@ -578,6 +581,7 @@ function useTableQueryData(args: {
   return {
     data,
     total,
+    dataUpdatedAt,
     isLoading,
     isFetching,
     isError,
@@ -712,6 +716,7 @@ export function useTableState(options: UseTableStateOptions): UseTableStateRetur
     resetExpanded,
     data: queryState.data,
     total: queryState.total,
+    dataUpdatedAt: queryState.dataUpdatedAt,
     isLoading: queryState.isLoading,
     isFetching: queryState.isFetching,
     isError: queryState.isError,

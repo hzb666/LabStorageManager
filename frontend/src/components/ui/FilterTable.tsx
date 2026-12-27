@@ -19,6 +19,7 @@ import {
   type TableSearchInputProps,
 } from "@/components/ui/TableFilters";
 import { useListSSE } from "@/hooks/useListSSE";
+import { useSSEStore } from "@/store/sseStore";
 import { useInlineSearchCompletion } from "@/hooks/useInlineSearchCompletion";
 import {
   DEFAULT_SEARCH_FIELD_OPTIONS,
@@ -611,10 +612,46 @@ function useFilterTableRealtime({
     });
   }, [filter.searchField, realtime?.searchFieldMap, searchFieldOptions]);
 
+  const hasExtraParams = useMemo(() => {
+    return Object.values(extraParams).some(
+      (value) => value !== undefined && value !== null && value !== "",
+    );
+  }, [extraParams]);
+
   const currentSortBy = filter.sorting[0]?.id;
   const staleKey = useMemo(() => {
     return `${realtime?.room ?? "__disabled__"}::${JSON.stringify(activeQueryKey)}`;
   }, [activeQueryKey, realtime?.room]);
+  const wasFetchingRef = useRef(false);
+  const fetchStartStaleVersionRef = useRef(0);
+  const fetchStartDataUpdatedAtRef = useRef(0);
+  const prevStaleKeyRef = useRef(staleKey);
+
+  useEffect(() => {
+    if (prevStaleKeyRef.current !== staleKey) {
+      prevStaleKeyRef.current = staleKey;
+      wasFetchingRef.current = filter.isFetching;
+      fetchStartStaleVersionRef.current = 0;
+      fetchStartDataUpdatedAtRef.current = filter.dataUpdatedAt;
+      return;
+    }
+
+    if (filter.isFetching && !wasFetchingRef.current) {
+      fetchStartStaleVersionRef.current = useSSEStore.getState().staleVersions[staleKey] ?? 0;
+      fetchStartDataUpdatedAtRef.current = filter.dataUpdatedAt;
+    } else if (!filter.isFetching && wasFetchingRef.current) {
+      if (
+        !filter.isError
+        && filter.dataUpdatedAt > fetchStartDataUpdatedAtRef.current
+        && fetchStartStaleVersionRef.current > 0
+      ) {
+        useSSEStore.getState().clearStaleKey(staleKey, fetchStartStaleVersionRef.current);
+      }
+      fetchStartStaleVersionRef.current = 0;
+    }
+    wasFetchingRef.current = filter.isFetching;
+  }, [filter.dataUpdatedAt, filter.isError, filter.isFetching, staleKey]);
+
   const handleRealtimeRefresh = React.useCallback(async () => {
     if (realtime?.onRefresh) {
       await realtime.onRefresh();
@@ -637,6 +674,7 @@ function useFilterTableRealtime({
       matchMode: filter.matchMode,
       sortBy: currentSortBy,
       statusFilter: filter.statusFilter,
+      hasExtraParams,
       isAtListStart: isTableAtTop,
       isFetching: filter.isFetching,
       isInteracting: hasExpandedRows || Boolean(window.getSelection()?.toString())

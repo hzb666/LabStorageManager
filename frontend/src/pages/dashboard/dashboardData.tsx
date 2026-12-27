@@ -143,18 +143,84 @@ function useModeAwareReconnect(
   }, [refreshSnapshot]);
 }
 
+const DASHBOARD_SSE_COALESCE_MS = 300;
+
+function useCoalescedSSERefresh(
+  enabled: boolean,
+  runRefresh: (changeId?: string) => void,
+  delayMs = DASHBOARD_SSE_COALESCE_MS,
+) {
+  const timerRef = useRef<number | null>(null);
+  const hasPendingRef = useRef(false);
+  const pendingChangeIdRef = useRef<string | undefined>(undefined);
+  const runRefreshRef = useRef(runRefresh);
+
+  useEffect(() => {
+    runRefreshRef.current = runRefresh;
+  }, [runRefresh]);
+
+  useEffect(() => {
+    if (!enabled && timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+      hasPendingRef.current = false;
+      pendingChangeIdRef.current = undefined;
+    }
+  }, [enabled]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      hasPendingRef.current = false;
+      pendingChangeIdRef.current = undefined;
+    };
+  }, []);
+
+  return useCallback(
+    (event?: SSEEventEnvelope) => {
+      const incomingChangeId = event?.change_id;
+      if (!hasPendingRef.current) {
+        hasPendingRef.current = true;
+        pendingChangeIdRef.current = incomingChangeId;
+      } else if (pendingChangeIdRef.current !== incomingChangeId) {
+        // 窗口内出现不同写入（或无 change_id）时清空 changeId，确保不跳过任何新变更。
+        pendingChangeIdRef.current = undefined;
+      }
+
+      if (timerRef.current !== null) {
+        return;
+      }
+      timerRef.current = window.setTimeout(() => {
+        timerRef.current = null;
+        const changeId = pendingChangeIdRef.current;
+        hasPendingRef.current = false;
+        pendingChangeIdRef.current = undefined;
+        runRefreshRef.current(changeId);
+      }, delayMs);
+    },
+    [delayMs],
+  );
+}
+
 function usePersonalSummarySSE(enabled: boolean, queryKey: readonly string[]) {
   const queryClient = useQueryClient();
-  const refreshSummary = useCallback((event?: SSEEventEnvelope) => {
-    refreshDashboardQueries(queryClient, queryKey, event?.change_id).catch(() => {});
+  const refreshSummaryNow = useCallback((changeId?: string) => {
+    refreshDashboardQueries(queryClient, queryKey, changeId).catch(() => {});
   }, [queryClient, queryKey]);
-  const handleReconnect = useModeAwareReconnect(enabled, refreshSummary);
+  const refreshSummaryCoalesced = useCoalescedSSERefresh(enabled, refreshSummaryNow);
+  const refreshSummaryImmediate = useCallback(() => {
+    refreshSummaryNow();
+  }, [refreshSummaryNow]);
+  const handleReconnect = useModeAwareReconnect(enabled, refreshSummaryImmediate);
   const handlers = useMemo(
     () =>
       Object.fromEntries(
-        PERSONAL_SUMMARY_SSE_EVENTS.map((eventType) => [eventType, refreshSummary]),
+        PERSONAL_SUMMARY_SSE_EVENTS.map((eventType) => [eventType, refreshSummaryCoalesced]),
       ),
-    [refreshSummary],
+    [refreshSummaryCoalesced],
   );
 
   useSSE({
@@ -163,7 +229,7 @@ function usePersonalSummarySSE(enabled: boolean, queryKey: readonly string[]) {
     handlers,
     autoConnect: enabled,
     onReconnect: handleReconnect,
-    onStreamStale: refreshSummary,
+    onStreamStale: refreshSummaryImmediate,
   });
 }
 
@@ -530,21 +596,25 @@ function useDashboardSummarySSE(
   windowStatsQueryKey?: readonly string[],
 ) {
   const queryClient = useQueryClient();
-  const refreshSummary = useCallback((event?: SSEEventEnvelope) => {
+  const refreshSummaryNow = useCallback((changeId?: string) => {
     const keys = [summaryQueryKey, DASHBOARD_SECTION_DETAIL_QUERY_KEY];
     if (windowStatsQueryKey) keys.push(windowStatsQueryKey);
     for (const key of keys) {
-      refreshDashboardQueries(queryClient, key, event?.change_id).catch(() => {});
+      refreshDashboardQueries(queryClient, key, changeId).catch(() => {});
     }
   }, [queryClient, summaryQueryKey, windowStatsQueryKey]);
+  const refreshSummaryCoalesced = useCoalescedSSERefresh(enabled, refreshSummaryNow);
+  const refreshSummaryImmediate = useCallback(() => {
+    refreshSummaryNow();
+  }, [refreshSummaryNow]);
   const handlers = useMemo(
     () =>
       Object.fromEntries(
-        ADMIN_SUMMARY_SSE_EVENTS.map((eventType) => [eventType, refreshSummary]),
+        ADMIN_SUMMARY_SSE_EVENTS.map((eventType) => [eventType, refreshSummaryCoalesced]),
       ),
-    [refreshSummary],
+    [refreshSummaryCoalesced],
   );
-  const handleReconnect = useModeAwareReconnect(enabled, refreshSummary);
+  const handleReconnect = useModeAwareReconnect(enabled, refreshSummaryImmediate);
 
   useSSE({
     rooms: ADMIN_SUMMARY_SSE_ROOMS,
@@ -552,7 +622,7 @@ function useDashboardSummarySSE(
     handlers,
     autoConnect: enabled,
     onReconnect: handleReconnect,
-    onStreamStale: refreshSummary,
+    onStreamStale: refreshSummaryImmediate,
   });
 }
 

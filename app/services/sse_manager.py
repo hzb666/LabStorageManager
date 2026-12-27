@@ -542,17 +542,39 @@ class SSEManager:
         loop = asyncio.get_running_loop()
         message_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=SSE_CLIENT_QUEUE_MAXSIZE)
         stop_event = threading.Event()
-        reader_task = asyncio.create_task(
-            asyncio.to_thread(self._pubsub_reader_worker, pubsub, loop, message_queue, stop_event),
+        reader_done: asyncio.Future[None] = loop.create_future()
+
+        def _settle_reader(error: BaseException | None = None) -> None:
+            if reader_done.done():
+                return
+            if error is not None:
+                reader_done.set_exception(error)
+            else:
+                reader_done.set_result(None)
+
+        def _run_reader() -> None:
+            try:
+                self._pubsub_reader_worker(pubsub, loop, message_queue, stop_event)
+            except BaseException as exc:  # noqa: BLE001 - forward thread failure to asyncio Future
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_settle_reader, exc)
+            else:
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(_settle_reader, None)
+
+        reader_thread = threading.Thread(
+            target=_run_reader,
             name="sse-redis-reader",
+            daemon=True,
         )
+        reader_thread.start()
 
         queue_get_task: asyncio.Task[dict[str, Any]] | None = None
         try:
             while True:
                 queue_get_task = asyncio.create_task(message_queue.get(), name="sse-redis-message-get")
                 done, _ = await asyncio.wait(
-                    {queue_get_task, reader_task},
+                    {queue_get_task, reader_done},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
 
@@ -571,10 +593,10 @@ class SSEManager:
                     with suppress(asyncio.CancelledError):
                         await queue_get_task
 
-                if reader_task in done:
+                if reader_done in done:
                     if stop_event.is_set():
                         break
-                    worker_error = reader_task.exception()
+                    worker_error = reader_done.exception()
                     if worker_error is not None:
                         raise RuntimeError("SSE Redis reader worker failed") from worker_error
                     raise RuntimeError("SSE Redis reader worker exited unexpectedly")
@@ -586,7 +608,7 @@ class SSEManager:
                     await queue_get_task
             await asyncio.to_thread(redis_pubsub.close_pubsub, pubsub)
             with suppress(Exception):
-                await reader_task
+                await reader_done
 
     def _mark_local_clients_stale(self) -> None:
         # Redis 恢复时可能已丢失消息或重置计数。清掉旧队列并要求重新获取快照。
@@ -599,20 +621,26 @@ class SSEManager:
             client.queue.put_nowait("event: stale\ndata: {}\n\n")
 
     async def _listener_loop(self) -> None:
+        mark_stale_on_subscribe = False
         while True:
             pubsub = None
             try:
                 pubsub = await asyncio.to_thread(redis_pubsub.subscribe_patterns, redis_key("sse:*"))
                 if pubsub is None:
+                    mark_stale_on_subscribe = True
                     await asyncio.sleep(SSE_REDIS_SUBSCRIBE_RETRY_SECONDS)
                     continue
 
-                self._mark_local_clients_stale()
+                if mark_stale_on_subscribe:
+                    self._mark_local_clients_stale()
+                # 首次正常订阅不误发 stale；后续任何断线重连恢复均标记客户端过期。
+                mark_stale_on_subscribe = True
                 # _consume_pubsub owns cleanup once the reader takes over.
                 active_pubsub, pubsub = pubsub, None
                 await self._consume_pubsub(active_pubsub)
 
             except Exception:
+                mark_stale_on_subscribe = True
                 logger.exception("SSE Redis listener error; retrying")
                 await asyncio.sleep(SSE_REDIS_LISTENER_ERROR_RETRY_SECONDS)
             finally:

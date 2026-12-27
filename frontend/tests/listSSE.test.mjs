@@ -171,3 +171,56 @@ test('a recovered Redis subscription resets old sequence tracking even without a
   assert.equal(received.length, 1)
   assert.equal(refs.lastSeqByRoomRef.current.inventory, 1)
 })
+
+test('created events with extraParams (e.g. structure search) mark stale instead of prepending', () => {
+  const state = list({ hasExtraParams: true })
+  state.create(row({ id: 2 }))
+  assert.equal(state.data.data.length, 1)
+  assert.equal(state.data.total, 1)
+  assert.equal(state.stale, 1)
+})
+
+test('created events under active search mark stale when status matches and ignore mismatched status', () => {
+  const matching = list({ searchKeyword: 'ys', statusFilter: 'in_stock' })
+  matching.create(row({ id: 2, status: 'in_stock', name: '乙酸' }))
+  assert.equal(matching.data.data.length, 1)
+  assert.equal(matching.stale, 1)
+
+  const mismatched = list({ searchKeyword: 'ys', statusFilter: 'borrowed' })
+  mismatched.create(row({ id: 3, status: 'in_stock', name: '乙酸' }))
+  assert.equal(mismatched.data.data.length, 1)
+  assert.equal(mismatched.stale, 0)
+})
+
+test('created events without search or extraParams at list start still prepend and increment total', () => {
+  const state = list({ hasExtraParams: false, searchKeyword: '', isAtListStart: true })
+  state.create(row({ id: 2, status: 'in_stock' }))
+  assert.equal(state.data.data.length, 2)
+  assert.equal(state.data.data[0].id, 2)
+  assert.equal(state.data.total, 2)
+  assert.equal(state.stale, 0)
+})
+
+test('updated events for unloaded rows ignore mismatched statusFilter and mark stale when status matches', () => {
+  const filtered = list({ statusFilter: 'borrowed' })
+  filtered.update(row({ id: 99, status: 'in_stock' }))
+  assert.equal(filtered.stale, 0)
+
+  filtered.update(row({ id: 100, status: 'borrowed' }))
+  assert.equal(filtered.stale, 1)
+})
+
+test('sseStore caps staleVersions at MAX_STALE_KEYS by evicting oldest entries', () => {
+  const store = useSSEStore.getState()
+  store.reset()
+  for (let i = 0; i < 120; i += 1) {
+    store.markStaleKey(`inventory::query-${i}`)
+  }
+  const versions = useSSEStore.getState().staleVersions
+  assert.equal(Object.keys(versions).length, 100)
+  assert.equal(store.hasStaleKey('inventory::query-0'), false)
+  assert.equal(store.hasStaleKey('inventory::query-19'), false)
+  assert.equal(store.hasStaleKey('inventory::query-20'), true)
+  assert.equal(store.hasStaleKey('inventory::query-119'), true)
+  store.reset()
+})

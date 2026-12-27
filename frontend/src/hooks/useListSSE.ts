@@ -26,6 +26,7 @@ export interface ListSSEContext {
   matchMode: SearchMatchMode
   sortBy?: string
   statusFilter?: string
+  hasExtraParams?: boolean
   isAtListStart?: boolean
   isInteracting?: boolean
   isFetching?: boolean
@@ -145,6 +146,7 @@ function canPrependCreatedItem(item: AnyRecord, context: ListSSEContext): boolea
     context.isAtListStart &&
       !context.isInteracting &&
       !context.isFetching &&
+      !context.hasExtraParams &&
       !normalizeText(context.searchKeyword) &&
       !context.sortBy &&
       matchesStatusFilter(item, context),
@@ -317,7 +319,17 @@ function handleCreatedListEvent(args: {
     handleUpdatedListEvent({ context, event, item, itemId, runtime })
     return
   }
-  if (!matchesCurrentFilters(item, context)) {
+  if (context.hasExtraParams) {
+    // Extra filters (e.g. structure search) cannot be evaluated client-side.
+    markStale()
+    return
+  }
+  if (!matchesStatusFilter(item, context)) {
+    return
+  }
+  if (normalizeText(context.searchKeyword)) {
+    // Single-term searches may hit pinyin/chemical-name-map/alias on the server.
+    markStale()
     return
   }
   if (!canPrependCreatedItem(item, context)) {
@@ -364,6 +376,9 @@ function shouldMarkUpdatedListEventStale(args: {
     return true
   }
   if (touchesCurrentSort(item, previous, context)) {
+    return true
+  }
+  if (context.hasExtraParams && changedFields(item, previous, ['cas_number'])) {
     return true
   }
   return Boolean(
@@ -426,6 +441,13 @@ function handleUpdatedListEvent(args: {
   const currentData = queryClient.getQueryData<InfiniteData<ListResponseData>>(queryKeyRef.current)
   const previous = currentData?.pages.flatMap(page => page.data)
     .find(row => getRecordId(row as AnyRecord) === itemId) as AnyRecord | undefined
+  if (!previous) {
+    if (!matchesStatusFilter(item, context)) {
+      return
+    }
+    markStale()
+    return
+  }
   const age = compareSnapshotVersions(previous, item)
   if (age !== null && age < 0) return
   if (age === null

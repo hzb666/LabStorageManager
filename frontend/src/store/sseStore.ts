@@ -29,12 +29,31 @@ type SSEConnectionsState = {
   connectionsByKey: Record<string, string>
 }
 
+const MAX_STALE_KEYS = 100
+
 const initialState = {
   clientId: null,
   activeClientIds: [],
   connectionsByKey: {},
   staleVersions: {} as Record<string, number>,
   staleRevision: 0,
+}
+
+function pruneStaleVersions(
+  versions: Record<string, number>,
+  maxKeys: number,
+): Record<string, number> {
+  const keys = Object.keys(versions)
+  if (keys.length <= maxKeys) {
+    return versions
+  }
+  const dropCount = keys.length - maxKeys
+  const sortedOldest = keys.sort((a, b) => versions[a] - versions[b])
+  const next = { ...versions }
+  for (let i = 0; i < dropCount; i += 1) {
+    delete next[sortedOldest[i]]
+  }
+  return next
 }
 
 function deriveConnectionsState(
@@ -87,10 +106,17 @@ export const useSSEStore = create<SSEState>((set, get) => ({
     }),
 
   markStaleKey: (key) =>
-    set((state) => ({
-      staleVersions: { ...state.staleVersions, [key]: state.staleRevision + 1 },
-      staleRevision: state.staleRevision + 1,
-    })),
+    set((state) => {
+      const nextVersion = state.staleRevision + 1
+      const nextVersions = pruneStaleVersions(
+        { ...state.staleVersions, [key]: nextVersion },
+        MAX_STALE_KEYS,
+      )
+      return {
+        staleVersions: nextVersions,
+        staleRevision: nextVersion,
+      }
+    }),
 
   clearStaleKey: (key, expectedVersion) =>
     set((state) => {

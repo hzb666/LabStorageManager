@@ -29,7 +29,7 @@ from app.services.sse_manager import (
 )
 
 router = APIRouter(tags=["Events"])
-SSE_SESSION_REVALIDATE_SECONDS = 15
+SSE_SESSION_REVALIDATE_SECONDS = 60
 SUMMARY_VIEW = "summary"
 
 ALLOWED_SSE_ROOMS = {
