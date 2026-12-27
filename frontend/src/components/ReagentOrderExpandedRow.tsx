@@ -1,7 +1,7 @@
 // Dashboard 和 ReagentOrders 共用这块展开信息，两处的 CAS 概览口径必须保持一致。
 import React, { useEffect, useState } from "react";
 
-import { LazyMoleculeStructure } from "@/components/ui/LazyMoleculeStructure";
+import MoleculeStructure from "@/components/ui/MoleculeStructure";
 import { reagentOrderAPI, type CASOverviewResponse } from "@/api/client";
 import { REAGENT_STATUS_MAP } from "@/lib/constants";
 import { formatDate, getInventoryBorrowLabel } from "@/lib/utils";
@@ -182,7 +182,7 @@ export const ReagentOrderExpandedRow = React.memo(
     return (
       <div className="p-3 flex flex-col md:flex-row gap-4 border-b border-border">
         <div className="hidden md:block shrink-0">
-          <LazyMoleculeStructure
+          <MoleculeStructure
             casNumber={item.cas_number}
             width={150}
             height={100}

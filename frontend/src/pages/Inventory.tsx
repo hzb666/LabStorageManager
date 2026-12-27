@@ -12,7 +12,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Button } from '@/components/ui/Button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/Dialog'
 import { LoadingButton } from '@/components/ui/LoadingButton'
-import { LazyMoleculeStructure } from '@/components/ui/LazyMoleculeStructure'
+import { MoleculeStructure } from '@/components/ui/MoleculeStructure'
 import { toast } from '@/lib/toast'
 
 import { BaseForm } from '@/components/BaseForm'
@@ -674,7 +674,7 @@ function InventoryExpandedRow({
   return (
     <div className="flex min-h-[124px] flex-col gap-4 border-b border-border p-3 md:flex-row">
       <div className="hidden shrink-0 md:block">
-        <LazyMoleculeStructure
+        <MoleculeStructure
           casNumber={item.cas_number}
           width={150}
           height={100}
@@ -836,7 +836,6 @@ function useDeferredStructureDialogClose() {
 
 function useInventoryStructureEditor() {
   const [structureDialogOpen, setStructureDialogOpen] = useState(false)
-  const [structureDialogMounted, setStructureDialogMounted] = useState(false)
   const [manualEditTarget, setManualEditTarget] = useState<ManualStructureEditTarget | null>(null)
   const [structureFilter, setStructureFilter] = useState<StructureInventoryFilter | null>(null)
   const [structureDraftMolblock, setStructureDraftMolblock] = useState<string | null>(null)
@@ -894,14 +893,12 @@ function useInventoryStructureEditor() {
   ) => {
     manualSavedHandlerRef.current = onSaved
     setManualEditTarget({ casNumber: cache.cas_number, molblock: cache.molblock })
-    setStructureDialogMounted(true)
     setStructureDialogOpen(true)
   }, [])
 
   const handleOpenStructureDialog = useCallback(() => {
     manualSavedHandlerRef.current = null
     setManualEditTarget(null)
-    setStructureDialogMounted(true)
     setStructureDialogOpen(true)
   }, [])
 
@@ -935,7 +932,6 @@ function useInventoryStructureEditor() {
     handleStructureDraftChange,
     handleStructureResults,
     manualEditTarget,
-    structureDialogMounted,
     structureDialogOpen,
     structureDraftMolblock,
     structureExtraParams,
@@ -1130,7 +1126,6 @@ function InventoryStructureSearchDialog({
     >
       <StructureSearchDialog
         open={structureEditor.structureDialogOpen}
-        keepMounted
         initialMolblock={initialMolblock}
         manualEditTarget={structureEditor.manualEditTarget}
         onDraftChange={structureEditor.handleStructureDraftChange}
@@ -1206,10 +1201,7 @@ function useInventoryBorrowController({
   }
 }
 
-function useInventoryChemistryResources(
-  structureDialogOpen: boolean,
-  structureDialogMounted: boolean,
-) {
+function useInventoryChemistryResources(structureDialogOpen: boolean) {
   const inventoryReadOnly = useInventoryReadOnly()
   const isMobile = useIsMobile()
   const structureToolsEnabled = structureSearchEnabled && !isMobile && !inventoryReadOnly
@@ -1223,7 +1215,7 @@ function useInventoryChemistryResources(
 
   return {
     isMobile,
-    shouldRenderStructureDialog: structureToolsEnabled && (structureDialogMounted || structureDialogOpen),
+    shouldRenderStructureDialog: structureToolsEnabled && structureDialogOpen,
     structureToolsEnabled,
   }
 }
@@ -1283,10 +1275,7 @@ export function InventoryPage() {
   )
   const procedureInventoryAvailability = useProcedureInventoryAvailability(procedureSearchResult)
   const { handleClearStructureFilter, structureFilter } = structureEditor
-  const chemistryResources = useInventoryChemistryResources(
-    structureEditor.structureDialogOpen,
-    structureEditor.structureDialogMounted,
-  )
+  const chemistryResources = useInventoryChemistryResources(structureEditor.structureDialogOpen)
   const loadInventory = useCallback(async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['inventory'] }, { throwOnError: true }),

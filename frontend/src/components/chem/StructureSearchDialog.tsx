@@ -469,14 +469,11 @@ export function StructureSearchDialog({
       return
     }
     setError(null)
-    if (manualEditTarget) {
-      onOpenChange(false)
-      return
-    }
+    onOpenChange(false)
+    if (manualEditTarget) return
 
-    trySaveStructureDraft(ketcherRef.current, onDraftChange).then((savedMolblock) => {
+    void trySaveStructureDraft(ketcherRef.current, onDraftChange).then((savedMolblock) => {
       markSearchMolblockLoaded(savedMolblock)
-      onOpenChange(false)
     })
   }, [ketcherRef, manualEditTarget, markSearchMolblockLoaded, onDraftChange, onOpenChange])
 
@@ -493,8 +490,8 @@ export function StructureSearchDialog({
         only_in_stock: false,
       })
       markSearchMolblockLoaded(exported.molblock)
-      await onResults(payload, matchMode, exported.molblock, exported.query, exported.format)
       onOpenChange(false)
+      await onResults(payload, matchMode, exported.molblock, exported.query, exported.format)
     } catch (searchError) {
       const message = getApiErrorMessage(searchError, '结构检索失败')
       if (isApiTimeoutError(searchError)) toast.error(message)
