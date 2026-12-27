@@ -248,7 +248,8 @@ def buffer_search_log(
         sort_json=sort_json,
         result_count=result_count,
         latency_ms=latency_ms,
-        skip_prediction=bool(raw_query and " " in raw_query),
+        # 含空格的多词查询不进入补全记忆；`&&` 分段 CAS 查询需保留拆分记忆。
+        skip_prediction=bool(raw_query and " " in raw_query and "&&" not in raw_query),
     )
     now_monotonic = time.monotonic()
     with _state_lock:
