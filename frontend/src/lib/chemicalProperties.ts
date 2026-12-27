@@ -313,6 +313,13 @@ export async function queryCompoundData(casNumber: string): Promise<ChemicalProp
   return requestPromise
 }
 
+// 同步读取内存缓存中的 SMILES（已过期则返回 null）。
+export function getCachedSmiles(casNumber: string): string | null {
+  const normalized = casNumber.trim()
+  if (!normalized || isSpecialCasValue(normalized)) return null
+  return getCachedProperties(normalized)?.smiles ?? null
+}
+
 // 获取 SMILES
 export async function querySmiles(casNumber: string): Promise<string | null> {
   const data = await queryCompoundData(casNumber)

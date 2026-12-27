@@ -15,7 +15,7 @@ import {
 import { MoleculeSurface } from '@/components/ui/MoleculeSurface'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/Tooltip'
 import { useIsMobile } from '@/hooks/useMobile'
-import { querySmiles } from '@/lib/chemicalProperties'
+import { getCachedSmiles, querySmiles } from '@/lib/chemicalProperties'
 import { loadRDKitModule, renderMoleculeSvgInWorker } from '@/lib/rdkitLoader'
 import type {
   Mol,
@@ -448,11 +448,34 @@ async function renderAndCacheMoleculeSvg(args: {
   return task
 }
 
+function getInitialSourceState(
+  casNumber: string,
+  smilesOverride?: string | null,
+): { smiles: string; loadingState: LoadingState; error: string } {
+  const normalizedSmilesOverride = smilesOverride?.trim()
+  if (normalizedSmilesOverride) {
+    return { smiles: normalizedSmilesOverride, loadingState: 'loading', error: '' }
+  }
+  if (!casNumber) {
+    return { smiles: '', loadingState: 'idle', error: '' }
+  }
+  if (isSpecialCasValue(casNumber)) {
+    return { smiles: '', loadingState: 'error', error: '生物试剂不适用' }
+  }
+  const cachedSmiles = getCachedSmiles(casNumber)
+  if (cachedSmiles) {
+    return { smiles: cachedSmiles, loadingState: 'loading', error: '' }
+  }
+  return { smiles: '', loadingState: 'loading', error: '' }
+}
+
 // 基于 CAS 查询 SMILES，并同步维护加载态、错误态与渲染前置数据。
 function useMoleculeSourceState(casNumber: string, smilesOverride?: string | null) {
-  const [smiles, setSmiles] = useState('')
-  const [loadingState, setLoadingState] = useState<LoadingState>('idle')
-  const [error, setError] = useState('')
+  const [smiles, setSmiles] = useState(() => getInitialSourceState(casNumber, smilesOverride).smiles)
+  const [loadingState, setLoadingState] = useState<LoadingState>(
+    () => getInitialSourceState(casNumber, smilesOverride).loadingState,
+  )
+  const [error, setError] = useState(() => getInitialSourceState(casNumber, smilesOverride).error)
 
   useEffect(() => {
     const normalizedSmilesOverride = smilesOverride?.trim()
@@ -483,6 +506,15 @@ function useMoleculeSourceState(casNumber: string, smilesOverride?: string | nul
       if (isSpecialCasValue(casNumber)) {
         if (!cancelled) {
           applySpecialCasState()
+        }
+        return
+      }
+
+      const cachedSmiles = getCachedSmiles(casNumber)
+      if (cachedSmiles) {
+        if (!cancelled) {
+          setError('')
+          setSmiles(cachedSmiles)
         }
         return
       }
@@ -548,21 +580,25 @@ function useMoleculeSvgState(args: {
     setLoadingState,
     setError,
   } = args
-  const [svgState, setSvgState] = useState<MoleculeSvgState>(EMPTY_SVG_STATE)
+  const cacheKey = smiles
+    ? createCacheKey({
+        smiles,
+        width,
+        height,
+        inlineZoom,
+        highlightQuery,
+        highlightQueryFormat,
+        highlightMatchMode,
+      })
+    : ''
+  const [svgState, setSvgState] = useState<MoleculeSvgState>(() =>
+    cacheKey ? readCachedSvgState(cacheKey, width, height) ?? EMPTY_SVG_STATE : EMPTY_SVG_STATE,
+  )
 
   useEffect(() => {
-    if (!smiles) return
+    if (!smiles || !cacheKey) return
 
     let isActive = true
-    const cacheKey = createCacheKey({
-      smiles,
-      width,
-      height,
-      inlineZoom,
-      highlightQuery,
-      highlightQueryFormat,
-      highlightMatchMode,
-    })
     setError('')
 
     const renderMolecule = async () => {
@@ -600,6 +636,7 @@ function useMoleculeSvgState(args: {
       isActive = false
     }
   }, [
+    cacheKey,
     smiles,
     width,
     height,
@@ -614,6 +651,10 @@ function useMoleculeSvgState(args: {
   if (!smiles) {
     // CAS 切换后先清空旧图，避免下一次查询完成前短暂闪出上一条结构。
     return EMPTY_SVG_STATE
+  }
+
+  if (!svgState.svgDataUri && cacheKey) {
+    return readCachedSvgState(cacheKey, width, height) ?? EMPTY_SVG_STATE
   }
 
   return svgState
@@ -943,16 +984,6 @@ function DesktopMoleculeStructure({
   const preview = getInlinePreview(inlineZoom, zoom.isOpen, { width, height, svgState })
 
   if (!casNumber) return null
-  if (loadingState === 'loading') {
-    return (
-      <MoleculeLoadingView
-        width={width}
-        height={height}
-        isDark={isDark}
-        quiet={Boolean(smilesOverride)}
-      />
-    )
-  }
   if (error || loadingState === 'error') {
     return (
       <MoleculeErrorView
@@ -963,7 +994,16 @@ function DesktopMoleculeStructure({
       />
     )
   }
-  if (!svgState.svgDataUri) return null
+  if (!svgState.svgDataUri) {
+    return (
+      <MoleculeLoadingView
+        width={width}
+        height={height}
+        isDark={isDark}
+        quiet={Boolean(smilesOverride)}
+      />
+    )
+  }
 
   return (
     <>

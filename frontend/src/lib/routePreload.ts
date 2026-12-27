@@ -1,3 +1,5 @@
+import { loadMoleculeStructure } from '@/lib/moleculePreload'
+
 type BrowserIdleWindow = Window & {
   requestIdleCallback?: (callback: IdleRequestCallback, options?: IdleRequestOptions) => number
   cancelIdleCallback?: (handle: number) => void
@@ -79,6 +81,7 @@ const CORE_ROUTES: readonly RouteImporter[] = [
   routeImporters.reagentOrders,
   routeImporters.consumableOrders,
   routeImporters.commonShelf,
+  loadMoleculeStructure,
 ]
 
 let coreWarmupScheduled = false
