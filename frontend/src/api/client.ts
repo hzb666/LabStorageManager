@@ -413,9 +413,9 @@ export interface DashboardPanelMetrics {
   threshold_days?: number | null
 }
 
-const listReagentOrders = createListReader<PaginatedResponse<unknown>>(api, '/reagent-orders/', true)
-const listConsumableOrders = createListReader<PaginatedResponse<unknown>>(api, '/consumable-orders/', true)
-const listInventory = createListReader<PaginatedResponse<unknown>>(api, '/inventory/', true)
+const listReagentOrders = createListReader<PaginatedResponse<unknown>>(api, '/reagent-orders/', 'all')
+const listConsumableOrders = createListReader<PaginatedResponse<unknown>>(api, '/consumable-orders/', 'all')
+const listInventory = createListReader<PaginatedResponse<unknown>>(api, '/inventory/', 'all')
 const listShelf = createListReader<PaginatedResponse<CommonShelfGroupApiRow>>(api, '/common-shelf/groups')
 const listNameMap = createListReader<PaginatedResponse<ChemicalNameMapItem>>(api, '/chemical-name-map')
 

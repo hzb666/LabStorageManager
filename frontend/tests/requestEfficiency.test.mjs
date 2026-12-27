@@ -556,7 +556,7 @@ test('resource names depend on each file, remain stable and support a legacy exp
   const libDir = await mkdtemp(path.join(tmpdir(), 'lab-assets-'))
   t.after(() => rm(libDir, { recursive: true, force: true }))
   const outputFile = path.join(libDir, 'assets.ts')
-  for (const file of ['RDKit_minimal.js', 'RDKit_minimal.wasm', 'SourceHanSansCN-VF.woff2']) {
+  for (const file of ['RDKit_minimal.js', 'RDKit_minimal.wasm', 'rdkit-render-worker.js', 'SourceHanSansCN-VF.woff2']) {
     await writeFile(path.join(libDir, file), file)
   }
   const sync = version => syncVersionedLibAssets({ libDir, outputFile, version })
@@ -569,6 +569,7 @@ test('resource names depend on each file, remain stable and support a legacy exp
   assert.notEqual(first.version, after.version)
   assert.notEqual(first.assets.rdkitWasmUrl, after.assets.rdkitWasmUrl)
   assert.equal(first.assets.rdkitScriptUrl, after.assets.rdkitScriptUrl)
+  assert.equal(first.assets.rdkitWorkerUrl, after.assets.rdkitWorkerUrl)
   assert.equal(first.assets.localFontPreferenceValue, after.assets.localFontPreferenceValue)
   assert.ok((await readFile(outputFile, 'utf8')).includes(after.assets.localFontUrl))
   assert.equal((await readdir(libDir)).filter(file => file.endsWith('.wasm')).length, 2)

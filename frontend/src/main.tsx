@@ -4,8 +4,11 @@ import { createRoot } from 'react-dom/client'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import '@/lib/browserProcessShim'
 import './index.css'
-import { bootstrapCacheVersion } from '@/lib/cacheVersionBootstrap'
+import App from './App.tsx'
+import { bootstrapCacheVersion, hasStoredCacheVersion } from '@/lib/cacheVersionBootstrap'
+import { preloadRouteForPath } from '@/lib/routePreload'
 import { initSentry } from '@/lib/sentry'
+import { useAuthStore } from '@/store/useStore'
 
 if (import.meta.env.DEV) {
   const LSM_BANNER = [
@@ -35,6 +38,7 @@ const queryClient = new QueryClient({
     queries: {
       refetchOnWindowFocus: false, // 推荐配置：切换浏览器标签页时不自动重新请求
       retry: 1,                    // 失败时默认重试 1 次
+      gcTime: 15 * 60 * 1000,      // 路由往返保留查询缓存 15 分钟
     },
   },
 })
@@ -45,13 +49,20 @@ function startCacheVersionBootstrap(): void {
   })
 }
 
-async function startApplication(): Promise<void> {
+function startApplication(): void {
   const rootElement = document.getElementById('root')
   if (!rootElement) {
     throw new Error('Root element not found')
   }
 
-  const { default: App } = await import('./App.tsx')
+  // 并行启动运行时状态检查、当前路由分包预加载与会话校验，消除串行瀑布流。
+  const { pathname, search } = globalThis.location
+  preloadRouteForPath(pathname)
+  startCacheVersionBootstrap()
+  if (hasStoredCacheVersion() && !(pathname === '/login' && new URLSearchParams(search).get('switch') === '1')) {
+    useAuthStore.getState().bootstrapAuth().catch(() => undefined)
+  }
+
   createRoot(rootElement).render(
     <StrictMode>
       {/* 3. 使用 QueryClientProvider 包裹你的 App，并传入 queryClient */}
@@ -60,13 +71,6 @@ async function startApplication(): Promise<void> {
       </QueryClientProvider>
     </StrictMode>,
   )
-  startCacheVersionBootstrap()
 }
 
-startApplication().catch((error) => {
-  console.error('Application startup failed:', error)
-  const rootElement = document.getElementById('root')
-  if (rootElement) {
-    rootElement.textContent = '应用启动失败，请刷新重试'
-  }
-})
+startApplication()

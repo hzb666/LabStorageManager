@@ -1,5 +1,5 @@
-import React from 'react'
-import { pinyin as toPinyin } from 'pinyin-pro'
+import React, { useEffect, useState } from 'react'
+import { getPinyinFnSync, loadPinyinModule, subscribePinyinReady } from '@/lib/pinyinLoader'
 
 import {
   SEARCH_MATCH_MODES,
@@ -36,7 +36,9 @@ const HIGHLIGHT_CLASS = 'bg-yellow-400/40 dark:bg-yellow-500/40'
 const SEPARATORS = String.raw`[\s\u00A0\u2002\u2003\u2009_.\-]`
 const SEPARATOR_REGEX = new RegExp(`${SEPARATORS}+`, 'g')
 const HANZI_REGEX = /[\u3400-\u9fff]/
+const ASCII_LETTER_REGEX = /[A-Za-z]/
 const LATIN_OR_DIGIT_REGEX = /[A-Za-z0-9]/
+const HANZI_PINYIN_CACHE_MAX_SIZE = 2000
 
 // 转义高亮词中的正则特殊字符，确保精确匹配按字面量执行。
 const escapeRegExp = (value: string): string =>
@@ -62,16 +64,22 @@ const getExactRegex = (highlight: string): RegExp => {
   return regex
 }
 
-// 获取单个汉字对应的无声调拼音，并做缓存以降低重复转换成本。
+// 获取单个汉字对应的无声调拼音；模块尚未就绪时返回空串且不写入缓存。
 const getHanziPinyin = (char: string): string => {
   const cached = hanziPinyinCache.get(char)
   if (cached !== undefined) return cached
+
+  const toPinyin = getPinyinFnSync()
+  if (!toPinyin) return ''
 
   const result = toPinyin(char, { toneType: 'none', type: 'array' })
   const pinyinValue = Array.isArray(result)
     ? String(result[0] ?? '').replaceAll(/\s+/g, '').toLowerCase()
     : String(result ?? '').replaceAll(/\s+/g, '').toLowerCase()
 
+  if (hanziPinyinCache.size >= HANZI_PINYIN_CACHE_MAX_SIZE) {
+    hanziPinyinCache.clear()
+  }
   hanziPinyinCache.set(char, pinyinValue)
   return pinyinValue
 }
@@ -281,6 +289,17 @@ const buildHighlightedText = (text: string, ranges: HighlightRange[]): React.Rea
   return <>{nodes}</>
 }
 
+function useLazyPinyinReady(waitingForPinyin: boolean): number {
+  const [tick, setTick] = useState(0)
+  useEffect(() => {
+    if (!waitingForPinyin) return undefined
+    const unsubscribe = subscribePinyinReady(() => setTick((current) => current + 1))
+    loadPinyinModule().catch(() => undefined)
+    return unsubscribe
+  }, [waitingForPinyin])
+  return tick
+}
+
 // 统一渲染搜索高亮文本；空格分段查询会独立匹配并合并每个关键字的区间。
 export const HighlightText = React.memo(function HighlightText({
   text,
@@ -288,9 +307,18 @@ export const HighlightText = React.memo(function HighlightText({
   fuzzy = false,
   matchMode = SEARCH_MATCH_MODES.CONTAINS,
 }: HighlightTextProps) {
-  if (text === null || text === undefined || text === '') return null
-  const strText = String(text)
-  const trimmedHighlight = highlight?.trim()
+  const strText = text === null || text === undefined || text === '' ? '' : String(text)
+  const trimmedHighlight = highlight?.trim() ?? ''
+  const waitingForPinyin = Boolean(
+    strText &&
+    trimmedHighlight &&
+    HANZI_REGEX.test(strText) &&
+    ASCII_LETTER_REGEX.test(trimmedHighlight) &&
+    !getPinyinFnSync(),
+  )
+  useLazyPinyinReady(waitingForPinyin)
+
+  if (!strText) return null
   if (!trimmedHighlight) return <>{strText}</>
 
   const terms = getHighlightTerms(trimmedHighlight, matchMode)

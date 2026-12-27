@@ -6,7 +6,7 @@ import {
   PopoverPortal,
 } from '@radix-ui/react-popover'
 import { ChevronDownIcon, ChevronUpIcon } from 'lucide-react'
-import { pinyin as toPinyin } from 'pinyin-pro'
+import { getPinyinFnSync, loadPinyinModule, subscribePinyinReady } from '@/lib/pinyinLoader'
 import { Input } from './Input'
 import { HighlightText } from './HighlightText'
 import { cn } from '@/lib/utils'
@@ -57,6 +57,7 @@ interface AutocompletePopupProps {
 }
 
 const HANZI_REGEX = /[\u3400-\u9fff]/
+const ASCII_LETTER_REGEX = /[A-Za-z]/
 const SEARCH_SEPARATOR_REGEX = /[\s_.-]+/g
 const OPTION_SEARCH_INDEX_CACHE_MAX_SIZE = 500
 const OPTION_SEARCH_INDEX_CACHE_TTL_MS = 10 * 60 * 1000
@@ -110,7 +111,7 @@ const shouldOpenAutocompletePopover = (params: {
   )
 }
 
-const getOptionSearchIndex = (label: string): OptionSearchIndex => {
+const getOptionSearchIndex = (label: string, onPinyinNeeded?: () => void): OptionSearchIndex => {
   const now = Date.now()
   const cached = optionSearchIndexCache.get(label)
   if (cached && cached.expiresAt > now) {
@@ -126,13 +127,22 @@ const getOptionSearchIndex = (label: string): OptionSearchIndex => {
     optionSearchIndexCache.delete(label)
   }
 
+  const normalizedLabel = normalizeSearchKeyword(label)
+  const toPinyin = getPinyinFnSync()
+  if (!toPinyin) {
+    if (HANZI_REGEX.test(label)) {
+      onPinyinNeeded?.()
+    }
+    return { normalizedLabel, fullPinyin: '', initials: '' }
+  }
+
   const pinyinArray = toPinyin(label, { toneType: 'none', type: 'array' })
   const pinyinTokens = (Array.isArray(pinyinArray) ? pinyinArray : [String(pinyinArray)])
     .map((token) => normalizeSearchKeyword(String(token)))
     .filter(Boolean)
 
   const index = {
-    normalizedLabel: normalizeSearchKeyword(label),
+    normalizedLabel,
     fullPinyin: pinyinTokens.join(''),
     initials: pinyinTokens.map((token) => token[0]).join(''),
   }
@@ -145,11 +155,11 @@ const getOptionSearchIndex = (label: string): OptionSearchIndex => {
   return index
 }
 
-const isOptionMatched = (option: AutocompleteOption, input: string): boolean => {
+const isOptionMatched = (option: AutocompleteOption, input: string, onPinyinNeeded?: () => void): boolean => {
   const normalizedInput = normalizeSearchKeyword(input)
   if (!normalizedInput) return false
 
-  const index = getOptionSearchIndex(option.label)
+  const index = getOptionSearchIndex(option.label, onPinyinNeeded)
   return (
     index.normalizedLabel.includes(normalizedInput) ||
     index.fullPinyin.includes(normalizedInput) ||
@@ -292,6 +302,37 @@ function AutocompletePopup({
   )
 }
 
+function useAutocompleteFilteredOptions(
+  options: AutocompleteOption[],
+  debouncedInputValue: string,
+  canSearch: boolean,
+  shouldShowAllOptions: boolean,
+) {
+  const [pinyinVersion, setPinyinVersion] = React.useState(0)
+  const { filteredOptions, needsPinyin } = React.useMemo(() => {
+    if (shouldShowAllOptions) return { filteredOptions: options, needsPinyin: false }
+    if (!canSearch) return { filteredOptions: [], needsPinyin: false }
+    const queryMayUsePinyin = ASCII_LETTER_REGEX.test(debouncedInputValue)
+    let waitingForPinyin = false
+    const matched = options.filter((opt) =>
+      isOptionMatched(opt, debouncedInputValue, queryMayUsePinyin ? () => {
+        waitingForPinyin = true
+      } : undefined)
+    )
+    return { filteredOptions: matched, needsPinyin: waitingForPinyin }
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- pinyinVersion forces re-filter once pinyin-pro finishes lazy-loading.
+  }, [options, debouncedInputValue, canSearch, shouldShowAllOptions, pinyinVersion])
+  React.useEffect(() => {
+    if (!needsPinyin) return undefined
+    const unsubscribe = subscribePinyinReady(() => {
+      setPinyinVersion((version) => version + 1)
+    })
+    loadPinyinModule().catch(() => undefined)
+    return unsubscribe
+  }, [needsPinyin])
+  return filteredOptions
+}
+
 export function Autocomplete({
   options,
   value = '',
@@ -334,11 +375,12 @@ export function Autocomplete({
     }, 100)
     return () => window.clearTimeout(timer)
   }, [inputValue])
-  const filteredOptions = React.useMemo(() => {
-    if (shouldShowAllOptions) return options
-    if (!canSearch) return []
-    return options.filter((opt) => isOptionMatched(opt, debouncedInputValue))
-  }, [options, debouncedInputValue, canSearch, shouldShowAllOptions])
+  const filteredOptions = useAutocompleteFilteredOptions(
+    options,
+    debouncedInputValue,
+    canSearch,
+    shouldShowAllOptions,
+  )
   const shouldOpen = shouldOpenAutocompletePopover({
     open,
     canSearch,

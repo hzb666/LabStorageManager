@@ -23,21 +23,22 @@ import {
   useInventorySnapshotCreatedAt,
 } from '@/lib/inventoryReadOnly'
 import { formatDateTime } from '@/lib/utils'
+import { routeImporters } from '@/lib/routePreload'
 
-// 懒加载页面组件 - 使用默认导出
-const Dashboard = lazy(() => import('@/pages/Dashboard').then(m => ({ default: m.Dashboard })))
-const InventoryPage = lazy(() => import('@/pages/Inventory').then(m => ({ default: m.InventoryPage })))
-const InventoryOperationTimelinePage = lazy(() => import('@/pages/InventoryOperationTimeline'))
-const CommonShelfPage = lazy(() => import('@/pages/CommonShelf').then(m => ({ default: m.CommonShelfPage })))
-const ImportPage = lazy(() => import('@/pages/Import').then(m => ({ default: m.ImportPage })))
-const CartImportPage = lazy(() => import('@/pages/CartImport').then(m => ({ default: m.CartImportPage })))
-const AdminUsersPage = lazy(() => import('@/pages/AdminUsers').then(m => ({ default: m.AdminUsersPage })))
-const ReagentOrdersPage = lazy(() => import('@/pages/ReagentOrders').then(m => ({ default: m.ReagentOrdersPage })))
-const ConsumableOrdersPage = lazy(() => import('@/pages/ConsumableOrders').then(m => ({ default: m.ConsumableOrdersPage })))
-const NotFoundPage = lazy(() => import('@/pages/NotFound').then(m => ({ default: m.NotFoundPage })))
-const DeviceManagement = lazy(() => import('@/pages/DeviceManagement').then(m => ({ default: m.default })))
-const AnnouncementManagement = lazy(() => import('@/pages/AnnouncementManagement').then(m => ({ default: m.AnnouncementManagement })))
-const OperationLogsPage = lazy(() => import('@/pages/OperationLogs').then(m => ({ default: m.default })))
+// 懒加载页面组件 - 复用 routePreload 以支持悬停/空闲预加载
+const Dashboard = lazy(routeImporters.dashboard)
+const InventoryPage = lazy(routeImporters.inventory)
+const InventoryOperationTimelinePage = lazy(routeImporters.inventoryTimeline)
+const CommonShelfPage = lazy(routeImporters.commonShelf)
+const ImportPage = lazy(routeImporters.importPage)
+const CartImportPage = lazy(routeImporters.cartImport)
+const AdminUsersPage = lazy(routeImporters.adminUsers)
+const ReagentOrdersPage = lazy(routeImporters.reagentOrders)
+const ConsumableOrdersPage = lazy(routeImporters.consumableOrders)
+const NotFoundPage = lazy(routeImporters.notFound)
+const DeviceManagement = lazy(routeImporters.devices)
+const AnnouncementManagement = lazy(routeImporters.adminAnnouncements)
+const OperationLogsPage = lazy(routeImporters.logs)
 
 function AuthCheckingScreen() {
   return <div className="min-h-svh flex items-center justify-center text-muted-foreground">正在验证登录状态...</div>
@@ -170,6 +171,7 @@ function AppContent() {
   useEffect(() => {
     const { pathname, search } = initialLocation.current
     if (pathname === '/login' && new URLSearchParams(search).get('switch') === '1') return
+    if (useAuthStore.getState().authStatus !== 'checking') return
     void bootstrapAuth()
   }, [bootstrapAuth])
 

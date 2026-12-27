@@ -1,4 +1,5 @@
 import type { QueryClient } from '@tanstack/react-query'
+import { useAuthStore } from '@/store/useStore'
 
 import { buildBackendUrl } from '@/lib/apiConfig'
 import {
@@ -232,6 +233,7 @@ async function requestBackendLogout(): Promise<void> {
 }
 
 async function clearClientState(queryClient: QueryClient): Promise<void> {
+  useAuthStore.getState().setUnauthenticated()
   disconnectAllSSEConnections()
   useSSEStore.getState().reset()
   queryClient.clear()
@@ -263,6 +265,10 @@ function persistRuntimeBootstrapState(
     persistCacheVersion(cacheVersion)
   }
   persistRuntimeTimeConfig(timeConfig)
+}
+
+export function hasStoredCacheVersion(): boolean {
+  return readStoredCacheVersion() !== null
 }
 
 export async function bootstrapCacheVersion(queryClient: QueryClient): Promise<CacheVersionBootstrapResult> {

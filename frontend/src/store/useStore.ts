@@ -171,7 +171,9 @@ export const useAuthStore = create<AuthState>()(
           }
 
           const epoch = ++authFlowEpoch
-          set({ authStatus: 'checking', isAuthenticated: false })
+          if (current.authStatus !== 'checking' || current.isAuthenticated) {
+            set({ authStatus: 'checking', isAuthenticated: false })
+          }
           bootstrapInFlight = (async () => {
             try {
               // 启动探测只用于判定“是否已登录”，不应触发全局失效弹窗。

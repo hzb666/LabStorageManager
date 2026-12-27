@@ -52,13 +52,16 @@ function unpackColumns<T>(value: T): T {
   return { ...metadata, data: data.map(row => Object.fromEntries(columns.map((column, index) => [column, row[index]]))) } as T
 }
 
-function wantsCompactSearch(enabled: boolean, config: AxiosRequestConfig) {
+type CompactMode = boolean | 'all'
+
+function wantsCompactResponse(mode: CompactMode, config: AxiosRequestConfig) {
+  if (mode === 'all') return true
   const search: unknown = config.params?.search
-  return enabled && typeof search === 'string' && search.length > 0
+  return mode && typeof search === 'string' && search.length > 0
 }
 
 /** 每个端点只留最近几页的独立副本。摘要不是查询键，每次都由服务端重新执行并比较正文。 */
-export function createListReader<T>(client: AxiosInstance, path: string, compactSearch = false) {
+export function createListReader<T>(client: AxiosInstance, path: string, compactMode: CompactMode = false) {
   const scopes = new WeakMap<object, Scope<T>>()
   return async (config: AxiosRequestConfig) => {
     const epoch = getAuthFlowEpoch()
@@ -66,7 +69,7 @@ export function createListReader<T>(client: AxiosInstance, path: string, compact
     if (!pages) return client.get<T>(path, config)
     const offset = pageSlot(config)
     const previous = pages.get(offset)
-    const compact = wantsCompactSearch(compactSearch, config)
+    const compact = wantsCompactResponse(compactMode, config)
     const response = await client.get<T>(path, {
       ...config,
       headers: {

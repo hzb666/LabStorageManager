@@ -44,6 +44,7 @@ import { Avatar, AvatarImage, AvatarFallback } from '@/components/ui/Avatar'
 import { SidebarLogo } from '@/components/SidebarLogo'
 import { AuthDeferredShell } from '@/components/AuthDeferredShell'
 import { getPublicAnnouncementsQueryOptions } from '@/lib/announcementQueries'
+import { getRoutePreloadProps, preloadCoreRoutesWhenIdle } from '@/lib/routePreload'
 
 type NavGroup = '功能' | '管理'
 type TooltipSide = ComponentProps<typeof TooltipContent>['side']
@@ -154,6 +155,7 @@ function DesktopSidebarNavItem({
     <DesktopCollapsedTooltip enabled={sidebarTooltipsEnabled} label={item.title}>
       <Link
         to={item.href}
+        {...getRoutePreloadProps(item.href)}
         className={getNavLinkClassName(
           isActive,
           'flex items-center rounded-lg pl-3 py-2.5 overflow-hidden relative isolate',
@@ -186,6 +188,7 @@ function MobileSidebarNavItem({
       key={item.href}
       to={item.href}
       onClick={onNavigate}
+      {...getRoutePreloadProps(item.href)}
       className={getNavLinkClassName(
         isActive,
         'flex items-center rounded-lg pl-3 py-2 text-base relative isolate',
@@ -248,6 +251,7 @@ function DesktopUserLink({
   return (
     <Link
       to="/devices"
+      {...getRoutePreloadProps('/devices')}
       className="flex items-center overflow-hidden hover:bg-muted rounded-lg p-1 -mx-1 transition-colors relative"
     >
       <div
@@ -442,6 +446,7 @@ function MobileUserLink({
     <Link
       to="/devices"
       onClick={closeMobileMenu}
+      {...getRoutePreloadProps('/devices')}
       className="flex items-center gap-3 mb-2 hover:bg-muted rounded-lg p-2 -mx-2 transition-colors relative"
     >
       {isDevicesActive && (
@@ -759,6 +764,14 @@ function LayoutDeferredOutlet({ pathname }: Readonly<{ pathname: string }>) {
   return <AuthDeferredShell pathname={pathname} />
 }
 
+function useIdleCoreRouteWarmup(enabled: boolean) {
+  useEffect(() => {
+    if (enabled) {
+      preloadCoreRoutesWhenIdle()
+    }
+  }, [enabled])
+}
+
 // 布局页负责拉取公告、维护桌面/移动侧栏状态、处理退出确认和移动端滚动锁定。
 export function Layout({ deferOutlet = false }: Readonly<{ deferOutlet?: boolean }>) {
   const location = useLocation()
@@ -786,6 +799,7 @@ export function Layout({ deferOutlet = false }: Readonly<{ deferOutlet?: boolean
   const [showBugButton, setShowBugButton] = useState(
     () => Date.now() >= getBugButtonHiddenUntil()
   )
+  useIdleCoreRouteWarmup(Boolean(userId && !deferOutlet))
   useEffect(() => {
     if (!userId || isAnnouncementPopupSuppressed) {
       return
@@ -842,9 +856,7 @@ export function Layout({ deferOutlet = false }: Readonly<{ deferOutlet?: boolean
   }, [logout, logoutConfirming])
 
   const handleLogoutBlur = useCallback(() => {
-    if (logoutConfirming) {
-      setLogoutConfirming(false)
-    }
+    if (logoutConfirming) setLogoutConfirming(false)
   }, [logoutConfirming])
 
   const filteredNavItems = getFilteredNavItems(user?.role)

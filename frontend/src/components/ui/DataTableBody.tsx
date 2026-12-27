@@ -1,11 +1,89 @@
 /** DataTable 表体组件。 */
-import React, { memo, useCallback, useRef } from 'react'
+import React, { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { flexRender } from '@tanstack/react-table'
 import type { Row, Cell } from '@tanstack/react-table'
 import type { Virtualizer } from '@tanstack/react-virtual'
-import { motion, AnimatePresence } from 'framer-motion'
 import { Loader2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+
+const EXPANDED_ROW_TRANSITION_MS = 150
+const EXPANDED_ROW_UNMOUNT_FALLBACK_MS = EXPANDED_ROW_TRANSITION_MS + 50
+
+function AnimatedExpandedRow<TData>({
+  isExpanded,
+  rowId,
+  original,
+  renderExpandedRow,
+}: Readonly<{
+  isExpanded: boolean
+  rowId: string
+  original: TData
+  renderExpandedRow: (row: TData) => React.ReactNode
+}>) {
+  const [snapshot, setSnapshot] = useState<{
+    rowId: string
+    original: TData
+    renderExpandedRow: (row: TData) => React.ReactNode
+  } | null>(
+    isExpanded ? { rowId, original, renderExpandedRow } : null
+  )
+  const [visible, setVisible] = useState(isExpanded)
+  const hasSnapshot = snapshot !== null
+
+  useEffect(() => {
+    if (isExpanded) {
+      let innerFrame = 0
+      const outerFrame = window.requestAnimationFrame(() => {
+        setSnapshot({ rowId, original, renderExpandedRow })
+        innerFrame = window.requestAnimationFrame(() => setVisible(true))
+      })
+      return () => {
+        window.cancelAnimationFrame(outerFrame)
+        window.cancelAnimationFrame(innerFrame)
+      }
+    }
+    if (!hasSnapshot && !visible) return undefined
+    let timer = 0
+    const frame = window.requestAnimationFrame(() => {
+      setVisible(false)
+      timer = window.setTimeout(() => setSnapshot(null), EXPANDED_ROW_UNMOUNT_FALLBACK_MS)
+    })
+    return () => {
+      window.cancelAnimationFrame(frame)
+      if (timer) window.clearTimeout(timer)
+    }
+  }, [isExpanded, rowId, original, renderExpandedRow, hasSnapshot, visible])
+
+  const isStaleRecycledSnapshot = !isExpanded && snapshot !== null && snapshot.rowId !== rowId
+  let activeSnapshot = isStaleRecycledSnapshot ? null : snapshot
+  if (isExpanded) {
+    activeSnapshot = { rowId, original, renderExpandedRow }
+  }
+  if (!activeSnapshot) return null
+
+  return (
+    <div
+      className="grid bg-muted/30 border-b dark:bg-input/30 border-border transition-[grid-template-rows,opacity] duration-150 ease-out"
+      style={{
+        gridTemplateRows: visible ? '1fr' : '0fr',
+        opacity: visible ? 1 : 0,
+      }}
+      onTransitionEnd={(event) => {
+        if (event.target === event.currentTarget && !isExpanded) {
+          setSnapshot(null)
+        }
+      }}
+    >
+      <div className="overflow-hidden min-h-0">
+        <MemoizedExpandedRow
+          key={activeSnapshot.rowId}
+          original={activeSnapshot.original}
+          renderExpandedRow={activeSnapshot.renderExpandedRow}
+        />
+      </div>
+    </div>
+  )
+}
 
 // ============================================================================
 // InnerRow 及相关子组件
@@ -72,6 +150,32 @@ function InnerRowComponent<TData>({
     [onRowClick, renderExpandedRow, row]
   )
 
+  let expandedSection: React.ReactNode = null
+  if (renderExpandedRow) {
+    if (disableExpandedRowAnimation) {
+      if (isExpanded) {
+        expandedSection = (
+          <div className="bg-muted/30 border-b dark:bg-input/30 border-border">
+            <MemoizedExpandedRow
+              key={row.id}
+              original={original}
+              renderExpandedRow={renderExpandedRow}
+            />
+          </div>
+        )
+      }
+    } else {
+      expandedSection = (
+        <AnimatedExpandedRow
+          isExpanded={isExpanded}
+          rowId={row.id}
+          original={original}
+          renderExpandedRow={renderExpandedRow}
+        />
+      )
+    }
+  }
+
   return (
     <div className="w-full">
       <div
@@ -119,35 +223,7 @@ function InnerRowComponent<TData>({
         })}
       </div>
 
-      <AnimatePresence initial={false}>
-        {isExpanded && renderExpandedRow && disableExpandedRowAnimation && (
-          <div className="bg-muted/30 border-b dark:bg-input/30 border-border">
-            <MemoizedExpandedRow
-              key={row.id}
-              original={original}
-              renderExpandedRow={renderExpandedRow}
-            />
-          </div>
-        )}
-        {isExpanded && renderExpandedRow && !disableExpandedRowAnimation && (
-          <motion.div
-            initial={{ height: 0, opacity: 0 }}
-            animate={{ height: 'auto', opacity: 1 }}
-            exit={{ height: 0, opacity: 0 }}
-            style={{ overflow: 'hidden' }}
-            transition={{ duration: 0.15, ease: 'easeOut' }}
-            className="bg-muted/30 border-b dark:bg-input/30 border-border"
-          >
-            <div>
-              <MemoizedExpandedRow
-                key={row.id}
-                original={original}
-                renderExpandedRow={renderExpandedRow}
-              />
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {expandedSection}
     </div>
   )
 }

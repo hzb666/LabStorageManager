@@ -32,6 +32,7 @@ const result = await build({
         '@/lib/runtimeTimeConfig': 'export const persistRuntimeTimeConfig = () => {}',
         '@/lib/sseRuntime': 'export const disconnectAllSSEConnections = () => {}',
         '@/store/sseStore': 'export const useSSEStore = {}',
+        '@/store/useStore': 'export const useAuthStore = { getState: () => ({ setUnauthenticated: () => {} }) }',
       }
       builder.onResolve({ filter: /^@\// }, ({ path }) => (
         path in mocks ? { path, namespace: 'mock' } : undefined
