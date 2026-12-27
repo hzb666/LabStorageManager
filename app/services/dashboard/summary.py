@@ -9,8 +9,10 @@ from sqlmodel import Session, select
 from app.core.config import settings
 from app.core.time_utils import get_utc_now, utc_iso_str
 from app.models.announcement import Announcement
+from app.models.common_shelf import CommonShelf
 from app.models.consumable_order import ConsumableOrder, ConsumableOrderStatus
-from app.models.inventory import Inventory, InventoryStatus
+from app.models.inventory import BorrowLog, Inventory, InventoryStatus
+from app.models.inventory_operation_log import InventoryOperationAction, InventoryOperationLog
 from app.models.reagent_order import ReagentOrder, ReagentOrderStatus
 from app.models.user import User
 from app.services.dashboard.common import (
@@ -21,10 +23,12 @@ from app.services.dashboard.common import (
     BOARD_SECTION_ORDERS,
     LIST_LIMIT,
     RECENT_WINDOW_DAYS,
+    ShortTTLCache,
     _board_panel_item,
     _build_dashboard_entity,
     _count_model_rows,
     _get_dashboard_section_page,
+    display_day_bucket,
 )
 from app.services.dashboard.items import (
     _build_system_status,
@@ -33,6 +37,7 @@ from app.services.dashboard.items import (
     _count_recent_management_actions,
     _count_stock_alert_items,
     _count_user_board_action_items,
+    _count_user_board_summary_metrics,
     _count_user_order_overview_items,
     _get_recent_management_actions,
     _get_risk_items,
@@ -41,26 +46,18 @@ from app.services.dashboard.items import (
     _get_user_board_action_items,
 )
 from app.services.dashboard.metrics import (
-    _active_consumable_order_clause,
-    _active_reagent_order_clause,
+    _aggregate_admin_consumable_metrics,
+    _aggregate_admin_inventory_metrics,
+    _aggregate_admin_reagent_metrics,
     _build_recent_window_stats,
-    _count_borrowed_inventory_delta,
-    _count_consumable_order_delta,
-    _count_long_pending_consumable_orders,
-    _count_long_pending_reagent_orders,
-    _count_long_unarrived_approved_reagent_orders,
-    _count_long_unconfirmed_approved_consumable_orders,
-    _count_overdue_borrows,
-    _count_pending_consumable_orders_overdue,
-    _count_pending_reagent_orders_overdue,
-    _count_pending_stockin_delta,
-    _count_pending_stockins_overdue,
-    _count_reagent_order_delta,
     _count_risk_items,
     _count_todo_items,
 )
+from app.services.db_cache_version import can_use_db_cache, get_db_cache_version
 from app.services.spec_utils import format_specification
 from app.services.user_utils import batch_get_user_names
+
+_dashboard_summary_cache = ShortTTLCache(ttl_seconds=10.0, max_items=128)
 
 
 def _get_admin_section_total(
@@ -113,8 +110,18 @@ def build_dashboard_window_stats(
     all_time: bool,
 ) -> dict[str, Any]:
     now = get_utc_now()
+    use_cache = can_use_db_cache(db)
+    cache_key = (
+        ("window_stats", window_days, all_time, get_db_cache_version(db), display_day_bucket(now))
+        if use_cache
+        else None
+    )
+    if cache_key is not None:
+        cached = _dashboard_summary_cache.get(cache_key)
+        if cached is not None:
+            return cached
     cutoff = None if all_time else now - timedelta(days=window_days)
-    return {
+    result = {
         "data": _build_recent_window_stats(
             db,
             cutoff=cutoff,
@@ -122,116 +129,111 @@ def build_dashboard_window_stats(
             is_all_time=all_time,
         )
     }
+    if cache_key is not None:
+        _dashboard_summary_cache.set(cache_key, result)
+    return result
 
 
 def build_admin_dashboard_summary(db: Session) -> dict[str, Any]:
     now = get_utc_now()
+    use_cache = can_use_db_cache(db)
+    cache_key = (
+        ("admin_summary", get_db_cache_version(db), display_day_bucket(now))
+        if use_cache
+        else None
+    )
+    if cache_key is not None:
+        cached = _dashboard_summary_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
     cutoff = now - timedelta(days=RECENT_WINDOW_DAYS)
     yesterday_cutoff = now - timedelta(days=1)
-    pending_reagent_count = _count_model_rows(
+
+    reagent_metrics = _aggregate_admin_reagent_metrics(
+        db, cutoff=cutoff, yesterday_cutoff=yesterday_cutoff, now=now
+    )
+    consumable_metrics = _aggregate_admin_consumable_metrics(
+        db, cutoff=cutoff, yesterday_cutoff=yesterday_cutoff, now=now
+    )
+    inventory_metrics = _aggregate_admin_inventory_metrics(
+        db, cutoff=cutoff, yesterday_cutoff=yesterday_cutoff, now=now
+    )
+    returned_borrow_count = _count_model_rows(
         db,
-        ReagentOrder,
-        ReagentOrder.status == ReagentOrderStatus.PENDING,
+        BorrowLog,
+        BorrowLog.return_time.is_not(None),
+        BorrowLog.return_time >= yesterday_cutoff,
     )
-    pending_consumable_count = _count_model_rows(
+    completed_stockin_count = _count_model_rows(
         db,
-        ConsumableOrder,
-        ConsumableOrder.status == ConsumableOrderStatus.PENDING,
+        InventoryOperationLog,
+        InventoryOperationLog.action == InventoryOperationAction.STOCK_IN,
+        InventoryOperationLog.created_at >= yesterday_cutoff,
     )
-    approved_reagent_count = _count_model_rows(
+    common_shelf_recent_count = _count_model_rows(
         db,
-        ReagentOrder,
-        ReagentOrder.status == ReagentOrderStatus.APPROVED,
+        CommonShelf,
+        CommonShelf.created_at >= cutoff,
     )
-    reagent_order_count = _count_model_rows(
-        db,
-        ReagentOrder,
-        _active_reagent_order_clause(cutoff),
-    )
-    consumable_order_count = _count_model_rows(
-        db,
-        ConsumableOrder,
-        _active_consumable_order_clause(cutoff),
-    )
-    borrowed_inventory_count = _count_model_rows(
-        db,
-        Inventory,
-        Inventory.status == InventoryStatus.BORROWED,
-    )
-    pending_stockin_count = _count_model_rows(
-        db,
-        Inventory,
-        Inventory.storage_location.is_(None),
-        Inventory.temporary_keeper_id.is_not(None),
-    )
-    recent_window_stats = _build_recent_window_stats(
-        db,
-        cutoff=cutoff,
-        window_days=RECENT_WINDOW_DAYS,
-    )
-    stock_alert_item_count = _count_stock_alert_items(db)
-    stock_alert_items = _get_stock_alert_items(db)
-    overdue_borrow_count = _count_overdue_borrows(db, now)
-    long_pending_reagent_order_count = _count_long_pending_reagent_orders(db, now)
-    long_pending_consumable_order_count = _count_long_pending_consumable_orders(
-        db,
-        now,
-    )
-    pending_reagent_overdue_count = _count_pending_reagent_orders_overdue(db, now)
-    pending_consumable_overdue_count = _count_pending_consumable_orders_overdue(
-        db,
-        now,
-    )
-    pending_stockin_overdue_count = _count_pending_stockins_overdue(db, now)
-    long_unarrived_approved_reagent_count = _count_long_unarrived_approved_reagent_orders(
-        db, now
-    )
-    long_unconfirmed_approved_consumable_count = (
-        _count_long_unconfirmed_approved_consumable_orders(db, now)
+    common_shelf_alert_count = _count_common_shelf_alerts(db)
+    stock_alert_item_count = (
+        inventory_metrics["inventory_stock_alert_count"] + common_shelf_alert_count
     )
     risk_item_count = (
-        long_pending_reagent_order_count
-        + long_pending_consumable_order_count
-        + long_unarrived_approved_reagent_count
-        + long_unconfirmed_approved_consumable_count
-        + pending_stockin_overdue_count
-        + overdue_borrow_count
+        reagent_metrics["long_pending_reagent_order_count"]
+        + consumable_metrics["long_pending_consumable_order_count"]
+        + reagent_metrics["long_unarrived_approved_reagent_count"]
+        + consumable_metrics["long_unconfirmed_approved_consumable_count"]
+        + inventory_metrics["pending_stockin_overdue_count"]
+        + inventory_metrics["overdue_borrow_count"]
     )
-    return {
+    result = {
         "data": {
-            "reagent_order_count": reagent_order_count,
-            "consumable_order_count": consumable_order_count,
-            "borrowed_inventory_count": borrowed_inventory_count,
-            "pending_stockin_count": pending_stockin_count,
-            "reagent_order_delta": _count_reagent_order_delta(db, yesterday_cutoff),
-            "consumable_order_delta": _count_consumable_order_delta(
-                db, yesterday_cutoff
+            "reagent_order_count": reagent_metrics["reagent_order_count"],
+            "consumable_order_count": consumable_metrics["consumable_order_count"],
+            "borrowed_inventory_count": inventory_metrics["borrowed_inventory_count"],
+            "pending_stockin_count": inventory_metrics["pending_stockin_count"],
+            "reagent_order_delta": reagent_metrics["reagent_order_delta"],
+            "consumable_order_delta": consumable_metrics["consumable_order_delta"],
+            "borrowed_inventory_delta": inventory_metrics["borrowed_since"] - returned_borrow_count,
+            "pending_stockin_delta": (
+                inventory_metrics["pending_stockin_created_since"] - completed_stockin_count
             ),
-            "borrowed_inventory_delta": _count_borrowed_inventory_delta(
-                db, yesterday_cutoff
+            "pending_reagent_count": reagent_metrics["pending_reagent_count"],
+            "pending_consumable_count": consumable_metrics["pending_consumable_count"],
+            "approved_reagent_count": reagent_metrics["approved_reagent_count"],
+            "overdue_borrow_count": inventory_metrics["overdue_borrow_count"],
+            "pending_reagent_overdue_count": reagent_metrics["pending_reagent_overdue_count"],
+            "pending_consumable_overdue_count": (
+                consumable_metrics["pending_consumable_overdue_count"]
             ),
-            "pending_stockin_delta": _count_pending_stockin_delta(
-                db, yesterday_cutoff
+            "pending_stockin_overdue_count": inventory_metrics["pending_stockin_overdue_count"],
+            "long_unarrived_approved_reagent_count": (
+                reagent_metrics["long_unarrived_approved_reagent_count"]
             ),
-            "pending_reagent_count": pending_reagent_count,
-            "pending_consumable_count": pending_consumable_count,
-            "approved_reagent_count": approved_reagent_count,
-            "overdue_borrow_count": overdue_borrow_count,
-            "pending_reagent_overdue_count": pending_reagent_overdue_count,
-            "pending_consumable_overdue_count": pending_consumable_overdue_count,
-            "pending_stockin_overdue_count": pending_stockin_overdue_count,
-            "long_unarrived_approved_reagent_count": long_unarrived_approved_reagent_count,
             "long_unconfirmed_approved_consumable_count": (
-                long_unconfirmed_approved_consumable_count
+                consumable_metrics["long_unconfirmed_approved_consumable_count"]
             ),
-            "common_stock_alert_count": _count_common_shelf_alerts(db),
-            **recent_window_stats,
+            "common_stock_alert_count": common_shelf_alert_count,
+            "recent_window_days": RECENT_WINDOW_DAYS,
+            "is_all_time": False,
+            "recent_arrival_count": reagent_metrics["recent_arrival_count"],
+            "recent_reagent_order_count": reagent_metrics["recent_reagent_order_count"],
+            "recent_consumable_order_count": consumable_metrics["recent_consumable_order_count"],
+            "stock_in_activity_count": (
+                inventory_metrics["recent_inventory_count"] + common_shelf_recent_count
+            ),
+            "order_total_value": reagent_metrics["order_total_value"],
             "todo_items": _get_todo_items(db, now),
             "risk_items": _get_risk_items(db, now),
             "recent_actions": _get_recent_management_actions(db),
-            "stock_alert_items": stock_alert_items,
+            "stock_alert_items": _get_stock_alert_items(db),
             "item_counts": {
-                "todo_items": pending_reagent_count + pending_consumable_count,
+                "todo_items": (
+                    reagent_metrics["pending_reagent_count"]
+                    + consumable_metrics["pending_consumable_count"]
+                ),
                 "risk_items": risk_item_count,
                 "stock_alert_items": stock_alert_item_count,
                 "recent_actions": _count_recent_management_actions(db),
@@ -244,6 +246,9 @@ def build_admin_dashboard_summary(db: Session) -> dict[str, Any]:
             "generated_at": utc_iso_str(now),
         }
     }
+    if cache_key is not None:
+        _dashboard_summary_cache.set(cache_key, result)
+    return result
 
 def _get_recent_completed_consumable_orders(db: Session) -> list[ConsumableOrder]:
     return db.exec(
@@ -370,9 +375,12 @@ def _get_board_summary_item_counts(
     current_user: User,
     now: datetime,
 ) -> dict[str, int]:
+    action_items, order_overview_items = _count_user_board_summary_metrics(
+        db, current_user.id, now
+    )
     return {
-        "action_items": _count_user_board_action_items(db, current_user.id, now),
-        "order_overview_items": _count_user_order_overview_items(db, current_user.id),
+        "action_items": action_items,
+        "order_overview_items": order_overview_items,
         "stock_alert_items": _count_stock_alert_items(db),
     }
 
@@ -386,7 +394,17 @@ def _get_empty_board_summary_item_counts() -> dict[str, int]:
 
 
 def _build_public_board_summary_data(db: Session, now: datetime) -> dict[str, Any]:
-    return {
+    use_cache = can_use_db_cache(db)
+    cache_key = (
+        ("public_board", get_db_cache_version(db), display_day_bucket(now))
+        if use_cache
+        else None
+    )
+    if cache_key is not None:
+        cached = _dashboard_summary_cache.get(cache_key)
+        if cached is not None:
+            return cached
+    result = {
         "action_items": [],
         "order_overview_items": [],
         "recent_items": [],
@@ -398,6 +416,9 @@ def _build_public_board_summary_data(db: Session, now: datetime) -> dict[str, An
         "system_version": settings.app_version,
         "generated_at": utc_iso_str(now),
     }
+    if cache_key is not None:
+        _dashboard_summary_cache.set(cache_key, result)
+    return result
 
 
 def _build_user_board_summary_data(
@@ -405,7 +426,17 @@ def _build_user_board_summary_data(
     current_user: User,
     now: datetime,
 ) -> dict[str, Any]:
-    return {
+    use_cache = can_use_db_cache(db)
+    cache_key = (
+        ("user_board", current_user.id, get_db_cache_version(db), display_day_bucket(now))
+        if use_cache
+        else None
+    )
+    if cache_key is not None:
+        cached = _dashboard_summary_cache.get(cache_key)
+        if cached is not None:
+            return cached
+    result = {
         "action_items": _get_user_board_action_items(db, current_user, now),
         "order_overview_items": _build_user_order_overview_items(
             db,
@@ -420,6 +451,9 @@ def _build_user_board_summary_data(
         "system_version": settings.app_version,
         "generated_at": utc_iso_str(now),
     }
+    if cache_key is not None:
+        _dashboard_summary_cache.set(cache_key, result)
+    return result
 
 
 def _get_board_section_total(

@@ -154,7 +154,18 @@ SQLITE_PERFORMANCE_FILTER_SORT_INDEX_UPGRADES: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS ix_user_sessions_user_device ON user_sessions (user_id, device_id)",
     "CREATE INDEX IF NOT EXISTS ix_user_sessions_user_expires ON user_sessions (user_id, expires_at)",
     "CREATE INDEX IF NOT EXISTS ix_user_sessions_user_ip ON user_sessions (user_id, ip_address)",
-    "CREATE INDEX IF NOT EXISTS ix_user_sessions_expires_at ON user_sessions (expires_at)",
+    # 高频仪表盘条件聚合与订单状态时间覆盖复合索引。
+    "CREATE INDEX IF NOT EXISTS ix_reagent_order_op_log_order_action_created ON reagent_order_operation_log (order_id, action, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_consumable_order_op_log_order_action_created ON consumable_order_operation_log (order_id, action, created_at)",
+    "CREATE INDEX IF NOT EXISTS ix_reagent_order_status_updated_at ON reagent_order (status, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_reagent_order_applicant_status_updated_at ON reagent_order (applicant_id, status, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_consumable_order_status_updated_at ON consumable_order (status, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_consumable_order_applicant_status_updated_at ON consumable_order (applicant_id, status, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_inventory_status_updated_at ON inventory (status, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_inventory_status_remaining_percent_updated_at ON inventory (status, remaining_percent, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_inventory_pending_stockin_created_at ON inventory (created_at DESC, id DESC) WHERE storage_location IS NULL AND temporary_keeper_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS ix_borrowlog_return_time ON borrowlog (return_time) WHERE return_time IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS ix_user_sessions_expires_last_active_user ON user_sessions (expires_at, last_active_at, user_id)",
 )
 
 
@@ -167,6 +178,7 @@ SQLITE_OBSOLETE_PERFORMANCE_INDEXES: tuple[str, ...] = (
     "ix_reagent_order_category_created_at_id",
     "ix_reagent_order_category_pinyin_created_at_id",
     "ix_reagent_order_category_pinyin_initials_created_at_id",
+    "ix_user_sessions_expires_at",
 )
 
 def _extract_index_name_from_create_statement(statement: str) -> str | None:

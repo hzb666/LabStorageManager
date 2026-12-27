@@ -113,8 +113,8 @@ def add_inventory_specification(item_dict: dict) -> dict:
 
 
 def serialize_inventory_items(db: Session, items: list) -> list[dict[str, Any]]:
-    # 库存列表通用序列化：批量补充用户名和规格字段。
-    from app.models.inventory import InventoryResponse
+    # 库存列表通用序列化：批量补充用户名和规格字段，跳过逐行 Pydantic 重校验。
+    from app.core.time_utils import utc_iso_str
     from app.services.user_utils import batch_get_user_names
 
     user_ids: set[int] = set()
@@ -131,11 +131,36 @@ def serialize_inventory_items(db: Session, items: list) -> list[dict[str, Any]]:
     users_map = batch_get_user_names(db, user_ids)
     result: list[dict[str, Any]] = []
     for item in items:
-        item_dict = InventoryResponse.model_validate(item).model_dump(mode="json")
-        item_dict["specification"] = format_specification(item.initial_quantity, item.unit)
-        item_dict["borrower_name"] = users_map.get(item.borrower_id)
-        item_dict["last_borrower_name"] = users_map.get(item.last_borrower_id)
-        item_dict["created_by_name"] = users_map.get(item.created_by_id)
-        item_dict["temporary_keeper_name"] = users_map.get(item.temporary_keeper_id)
-        result.append(item_dict)
+        item_status = item.status
+        result.append({
+            "id": item.id,
+            "internal_code": item.internal_code,
+            "cas_number": item.cas_number,
+            "name": item.name,
+            "english_name": item.english_name,
+            "alias": item.alias,
+            "category": item.category,
+            "brand": item.brand,
+            "purity": item.purity,
+            "storage_location": item.storage_location,
+            "initial_quantity": item.initial_quantity,
+            "remaining_quantity": item.remaining_quantity,
+            "remaining_percent": item.remaining_percent,
+            "unit": item.unit,
+            "status": item_status.value if hasattr(item_status, "value") else item_status,
+            "borrower_id": item.borrower_id,
+            "last_borrower_id": item.last_borrower_id,
+            "is_hazardous": bool(item.is_hazardous),
+            "temporary_keeper_id": item.temporary_keeper_id,
+            "source_order_id": item.source_order_id,
+            "created_by_id": item.created_by_id,
+            "notes": item.notes,
+            "created_at": utc_iso_str(item.created_at),
+            "updated_at": utc_iso_str(item.updated_at),
+            "specification": format_specification(item.initial_quantity, item.unit),
+            "borrower_name": users_map.get(item.borrower_id),
+            "last_borrower_name": users_map.get(item.last_borrower_id),
+            "created_by_name": users_map.get(item.created_by_id),
+            "temporary_keeper_name": users_map.get(item.temporary_keeper_id),
+        })
     return result

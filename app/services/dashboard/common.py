@@ -1,18 +1,79 @@
 """Shared dashboard response builders and query helpers."""
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func
+from sqlalchemy import and_, func
 from sqlmodel import Session, select
 
-from app.core.time_utils import utc_iso_str
+from app.core.constants import LOW_STOCK_PERCENT
+from app.core.time_utils import to_display_time, utc_iso_str
 from app.models.consumable_order import ConsumableOrder
-from app.models.inventory import Inventory
+from app.models.inventory import Inventory, InventoryStatus
 from app.models.reagent_order import ReagentOrder
 from app.services.spec_utils import format_specification
+
+INVENTORY_STOCK_ALERT_STATUSES = (
+    InventoryStatus.IN_STOCK,
+    InventoryStatus.RUN_SHORT,
+    InventoryStatus.CONSUMED,
+)
+
+
+def display_day_bucket(now: datetime) -> str:
+    display_now = to_display_time(now)
+    return display_now.date().isoformat() if display_now is not None else now.date().isoformat()
+
+
+def _inventory_stock_alert_clause():
+    computed_percent = Inventory.remaining_quantity / func.nullif(Inventory.initial_quantity, 0)
+    remaining_percent = func.coalesce(Inventory.remaining_percent, computed_percent)
+    return and_(
+        Inventory.status.in_(INVENTORY_STOCK_ALERT_STATUSES),
+        Inventory.initial_quantity.is_not(None),
+        Inventory.initial_quantity > 0,
+        Inventory.remaining_quantity.is_not(None),
+        remaining_percent <= LOW_STOCK_PERCENT,
+    )
+
+
+class ShortTTLCache:
+    """Thread-safe bounded short-TTL in-memory cache with expired-entry pruning."""
+
+    def __init__(self, *, ttl_seconds: float, max_items: int) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._max_items = max_items
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[Any, ...], tuple[float, Any]] = {}
+
+    def get(self, key: tuple[Any, ...]) -> Any | None:
+        now_mono = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            expires_at, payload = entry
+            if now_mono >= expires_at:
+                self._entries.pop(key, None)
+                return None
+            return payload
+
+    def set(self, key: tuple[Any, ...], payload: Any) -> None:
+        now_mono = time.monotonic()
+        expires_at = now_mono + self._ttl_seconds
+        with self._lock:
+            self._entries[key] = (expires_at, payload)
+            if len(self._entries) > self._max_items:
+                expired_keys = [k for k, (exp, _) in self._entries.items() if now_mono >= exp]
+                for expired_key in expired_keys:
+                    self._entries.pop(expired_key, None)
+                while len(self._entries) > self._max_items:
+                    oldest_key = min(self._entries, key=lambda k: self._entries[k][0])
+                    self._entries.pop(oldest_key, None)
 
 RECENT_WINDOW_DAYS = 7
 DASHBOARD_WINDOW_MIN_DAYS = 3

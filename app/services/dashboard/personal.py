@@ -14,7 +14,12 @@ from app.models.reagent_order import ReagentOrder, ReagentOrderStatus
 from app.services.dashboard.common import (
     LONG_UNARRIVED_APPROVED_DAYS,
     PENDING_STOCKIN_ALERT_DAYS,
+    ShortTTLCache,
+    display_day_bucket,
 )
+from app.services.db_cache_version import can_use_db_cache, get_db_cache_version
+
+_personal_cache = ShortTTLCache(ttl_seconds=10.0, max_items=256)
 
 PERSONAL_REAGENT_ORDER_STATUSES = (
     ReagentOrderStatus.PENDING,
@@ -143,6 +148,16 @@ def build_personal_dashboard_summary(
     """Return personal card counts without materializing list rows."""
 
     current_time = now or get_utc_now()
+    cache_key = (
+        (user_id, get_db_cache_version(db), display_day_bucket(current_time))
+        if now is None and can_use_db_cache(db)
+        else None
+    )
+    if cache_key is not None:
+        cached = _personal_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
     approved_cutoff = get_display_day_age_cutoff(
         LONG_UNARRIVED_APPROVED_DAYS,
         current_time,
@@ -173,7 +188,7 @@ def build_personal_dashboard_summary(
         overdue_cutoff=stockin_cutoff,
     )
 
-    return {
+    result = {
         "reagent_count": reagent_count,
         "reagent_arrival_overdue_count": reagent_overdue_count,
         "consumable_count": consumable_count,
@@ -183,3 +198,6 @@ def build_personal_dashboard_summary(
         "stockin_count": stockin_count,
         "stockin_overdue_count": stockin_overdue_count,
     }
+    if cache_key is not None:
+        _personal_cache.set(cache_key, result)
+    return result

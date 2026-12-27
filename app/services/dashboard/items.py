@@ -4,10 +4,10 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, case, func, or_
 from sqlmodel import Session, select
 
-from app.core.constants import LOW_STOCK_PERCENT, OVERDUE_BORROW_DAYS
+from app.core.constants import OVERDUE_BORROW_DAYS
 from app.core.time_utils import get_display_day_age_cutoff, utc_iso_str
 from app.models.chemical_name_map import ChemicalNameMap
 from app.models.common_shelf import CommonShelf, CommonShelfGroup
@@ -34,6 +34,7 @@ from app.services.dashboard.common import (
     _count_model_rows,
     _exec_dashboard_limited,
     _inventory_detail,
+    _inventory_stock_alert_clause,
     _join_dashboard_detail_parts,
     _reagent_detail,
     _with_dashboard_structured,
@@ -41,12 +42,6 @@ from app.services.dashboard.common import (
 from app.services.log_timeline_renderer import render_log_timeline_rows
 from app.services.spec_utils import format_specification
 from app.services.user_utils import batch_get_user_names
-
-INVENTORY_STOCK_ALERT_STATUSES = (
-    InventoryStatus.IN_STOCK,
-    InventoryStatus.RUN_SHORT,
-    InventoryStatus.CONSUMED,
-)
 
 
 def _get_timeline_operator_id(row: LogTimeline) -> int | None:
@@ -252,19 +247,20 @@ def _build_user_activity_system_status(db: Session, now: datetime) -> list[dict[
         db,
         select(func.count()).select_from(User).where(User.is_active.is_(True)),
     )
-    active_session_count = _count(
-        db,
-        select(func.count())
-        .select_from(UserSession)
-        .where(UserSession.expires_at > now),
-    )
-    recent_active_user_count = _count(
-        db,
-        select(func.count(func.distinct(UserSession.user_id)))
+    session_row = db.exec(
+        select(
+            func.count(UserSession.id),
+            func.count(
+                func.distinct(
+                    case((UserSession.last_active_at >= active_since, UserSession.user_id), else_=None)
+                )
+            ),
+        )
         .select_from(UserSession)
         .where(UserSession.expires_at > now)
-        .where(UserSession.last_active_at >= active_since),
-    )
+    ).one()
+    active_session_count = int(session_row[0] or 0)
+    recent_active_user_count = int(session_row[1] or 0)
     return [
         _build_system_status_item(
             active_user_count,
@@ -462,6 +458,69 @@ def _get_user_overdue_borrowed_items(
     if limit is not None:
         statement = statement.limit(limit)
     return db.exec(statement).all()
+
+
+def _count_user_board_summary_metrics(
+    db: Session,
+    user_id: int,
+    now: datetime,
+) -> tuple[int, int]:
+    """Compute (action_items_count, order_overview_count) with one query per table."""
+    overdue_cutoff = get_display_day_age_cutoff(OVERDUE_BORROW_DAYS, now)
+    reagent_row = db.exec(
+        select(
+            func.coalesce(
+                func.sum(case((ReagentOrder.status == ReagentOrderStatus.APPROVED, 1), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (ReagentOrder.status.in_(BOARD_ORDER_OVERVIEW_REAGENT_STATUSES), 1),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+        )
+        .select_from(ReagentOrder)
+        .where(
+            ReagentOrder.applicant_id == user_id,
+            ReagentOrder.status.in_(BOARD_ORDER_OVERVIEW_REAGENT_STATUSES),
+        )
+    ).one()
+    consumable_row = db.exec(
+        select(
+            func.coalesce(
+                func.sum(case((ConsumableOrder.status == ConsumableOrderStatus.APPROVED, 1), else_=0)),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (ConsumableOrder.status.in_(BOARD_ORDER_OVERVIEW_CONSUMABLE_STATUSES), 1),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+        )
+        .select_from(ConsumableOrder)
+        .where(
+            ConsumableOrder.applicant_id == user_id,
+            ConsumableOrder.status.in_(BOARD_ORDER_OVERVIEW_CONSUMABLE_STATUSES),
+        )
+    ).one()
+    overdue_borrow_count = _count_model_rows(
+        db,
+        Inventory,
+        Inventory.status == InventoryStatus.BORROWED,
+        Inventory.borrower_id == user_id,
+        Inventory.updated_at < overdue_cutoff,
+    )
+    action_items = int(reagent_row[0] or 0) + int(consumable_row[0] or 0) + overdue_borrow_count
+    order_overview = int(reagent_row[1] or 0) + int(consumable_row[1] or 0)
+    return action_items, order_overview
 
 
 def _count_user_board_action_items(
@@ -860,16 +919,10 @@ def _count_common_shelf_alerts(db: Session) -> int:
 
 
 def _count_inventory_stock_alerts(db: Session) -> int:
-    computed_percent = Inventory.remaining_quantity / func.nullif(Inventory.initial_quantity, 0)
-    remaining_percent = func.coalesce(Inventory.remaining_percent, computed_percent)
     statement = (
         select(func.count())
         .select_from(Inventory)
-        .where(Inventory.status.in_(INVENTORY_STOCK_ALERT_STATUSES))
-        .where(Inventory.initial_quantity.is_not(None))
-        .where(Inventory.initial_quantity > 0)
-        .where(Inventory.remaining_quantity.is_not(None))
-        .where(remaining_percent <= LOW_STOCK_PERCENT)
+        .where(_inventory_stock_alert_clause())
     )
     return _count(db, statement)
 
@@ -886,11 +939,7 @@ def _get_inventory_stock_alerts(
     remaining_percent = func.coalesce(Inventory.remaining_percent, computed_percent)
     statement = (
         select(Inventory, remaining_percent.label("remaining_percent"))
-        .where(Inventory.status.in_(INVENTORY_STOCK_ALERT_STATUSES))
-        .where(Inventory.initial_quantity.is_not(None))
-        .where(Inventory.initial_quantity > 0)
-        .where(Inventory.remaining_quantity.is_not(None))
-        .where(remaining_percent <= LOW_STOCK_PERCENT)
+        .where(_inventory_stock_alert_clause())
         .order_by(remaining_percent.asc(), Inventory.updated_at.desc())
     )
     if limit is not None:

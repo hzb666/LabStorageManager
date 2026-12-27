@@ -33,6 +33,8 @@ def _configure_read_only_connection(dbapi_connection, _connection_record) -> Non
     cursor.execute("PRAGMA query_only=ON")
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.execute("PRAGMA busy_timeout=1000")
+    cursor.execute("PRAGMA cache_size=-8192")
+    cursor.execute("PRAGMA temp_store=MEMORY")
     cursor.close()
 
 
