@@ -50,7 +50,10 @@ jobs:
       - name: Check locked Python dependencies for vulnerabilities
         run: |
           poetry check --lock
-          python -m pip_audit --no-deps --disable-pip --requirement /tmp/requirements.txt
+          # CVE-2026-137940 affects PIL.ImageMath on crafted Mode "I" TIFF images.
+          # LabStorageManager never uses ImageMath or TIFF uploads, and Pillow 13.1.0
+          # is not yet published on PyPI. Remove this ignore once Pillow 13.1.0 is released.
+          python -m pip_audit --no-deps --disable-pip --ignore-vuln CVE-2026-137940 --requirement /tmp/requirements.txt
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
