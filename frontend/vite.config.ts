@@ -7,7 +7,7 @@ import react from '@vitejs/plugin-react'
 import { defineConfig, type Plugin, type PluginOption } from 'vite'
 
 const chunkGroups: Record<string, string[]> = {
-  'vendor-react': ['react', 'react-dom', 'react-router-dom'],
+  'vendor-react': ['react', 'react-dom', 'scheduler', 'react-router', 'react-router-dom'],
   'vendor-tanstack': ['@tanstack/react-query', '@tanstack/react-virtual'],
   'vendor-ui': ['@tanstack/react-table', 'lucide-react', 'clsx', 'tailwind-merge', 'class-variance-authority'],
   'vendor-form': ['react-hook-form', '@hookform/resolvers', 'valibot'],
@@ -26,15 +26,16 @@ const chunkGroups: Record<string, string[]> = {
   ],
 }
 
-const resolveManualChunk = (moduleId: string): string | undefined => {
-  const normalizedModuleId = moduleId.replace(/\\/g, '/')
-  for (const [chunkName, packages] of Object.entries(chunkGroups)) {
-    if (packages.some((pkg) => normalizedModuleId.includes(`/node_modules/${pkg}/`))) {
-      return chunkName
-    }
-  }
-  return undefined
-}
+const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+const codeSplittingGroups = Object.entries(chunkGroups).map(([name, packages]) => ({
+  name,
+  priority: name === 'vendor-react' ? 20 : 10,
+  includeDependenciesRecursively: false,
+  test: new RegExp(
+    `[\\\\/]node_modules[\\\\/](?:${packages.map(escapeRegExp).join('|')})[\\\\/](?!.*node_modules[\\\\/])`,
+  ),
+}))
 
 const gzipAsync = promisify(gzip)
 const brotliCompressAsync = promisify(brotliCompress)
@@ -180,8 +181,11 @@ export default defineConfig({
         pluginTimings: false,
       },
       output: {
-        // 手动分割代码块
-        manualChunks: resolveManualChunk,
+        // 手动分割代码块（关闭递归吸入依赖，避免 React 等基础库被卷入 Ketcher 分包）
+        codeSplitting: {
+          includeDependenciesRecursively: false,
+          groups: codeSplittingGroups,
+        },
       },
     },
   },
