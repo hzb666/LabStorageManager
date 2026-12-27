@@ -28,6 +28,12 @@ const ASSET_DEFINITIONS = [
     preferenceValue: null,
   },
   {
+    sourceName: 'rdkit-render-worker.js',
+    generatedName: (version) => `rdkit-render-worker-${version}.js`,
+    property: 'rdkitWorkerUrl',
+    preferenceValue: null,
+  },
+  {
     sourceName: 'SourceHanSansCN-VF.woff2',
     generatedName: (version) => `SourceHanSansCN-VF-${version}.woff2`,
     property: 'localFontUrl',
@@ -76,6 +82,7 @@ export function generateStaticAssetsModule({ version, assets }) {
     'export const LIB_ASSETS = {',
     `  rdkitScriptUrl: '${assets.rdkitScriptUrl}',`,
     `  rdkitWasmUrl: '${assets.rdkitWasmUrl}',`,
+    `  rdkitWorkerUrl: '${assets.rdkitWorkerUrl}',`,
     `  localFontUrl: '${assets.localFontUrl}',`,
     `  localFontPreferenceValue: '${assets.localFontPreferenceValue}',`,
     '} as const',

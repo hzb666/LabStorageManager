@@ -1,7 +1,6 @@
-import { useState, useEffect, useId } from 'react'
+import { useState, useEffect } from 'react'
 import type { CSSProperties, HTMLAttributes } from 'react'
 import { createPortal } from 'react-dom'
-import { motion } from 'framer-motion'
 import {
   useFloating,
   autoUpdate,
@@ -13,11 +12,18 @@ import {
   useInteractions,
   useTransitionStyles,
 } from '@floating-ui/react'
+import { MoleculeSurface } from '@/components/ui/MoleculeSurface'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/Tooltip'
 import { useIsMobile } from '@/hooks/useMobile'
 import { querySmiles } from '@/lib/chemicalProperties'
-import { loadRDKitModule } from '@/lib/rdkitLoader'
-import type { Mol, RDKitModule } from '@/lib/rdkitLoader'
+import { loadRDKitModule, renderMoleculeSvgInWorker } from '@/lib/rdkitLoader'
+import type {
+  Mol,
+  MoleculeWorkerRenderResult,
+  RDKitModule,
+  StructureHighlightMatchMode,
+  StructureHighlightQueryFormat,
+} from '@/lib/rdkitLoader'
 import { isSpecialCasValue } from '@/lib/validationSchemas'
 
 const moleculeTransition = {
@@ -26,19 +32,10 @@ const moleculeTransition = {
   open: { transform: 'scale(1)', opacity: 1 },
   close: { transform: 'scale(0.9)', opacity: 0 },
 }
-const moleculeEase = [0.25, 0.1, 0.25, 1] as const
-const inlineZoomAnimation = { scale: [0.9, 1], opacity: [0, 1] }
-const inlineRestAnimation = { scale: 1, opacity: 1 }
+const INLINE_IMAGE_TRANSITION =
+  'width 200ms cubic-bezier(0.25, 0.1, 0.25, 1), height 200ms cubic-bezier(0.25, 0.1, 0.25, 1)'
 
-/** 悬浮预览与展开行放大层共用外观，避免阴影和圆角偏离。 */
-export function MoleculeSurface({ className = '', ...props }: HTMLAttributes<HTMLDivElement>) {
-  return (
-    <div
-      className={`rounded-xl bg-white dark:bg-[#121212] shadow-[0_8px_30px_rgb(0,0,0,0.08)] dark:shadow-[0_10px_40px_rgba(0,0,0,0.6)] ${className}`}
-      {...props}
-    />
-  )
-}
+export { MoleculeSurface }
 
 interface MoleculeStructureProps {
   casNumber: string
@@ -54,20 +51,21 @@ interface MoleculeStructureProps {
   tooltipSideOffset?: number
 }
 
-type StructureHighlightQueryFormat = 'smarts' | 'molblock' | 'smiles'
-type StructureHighlightMatchMode = 'substructure' | 'exact'
-
 type LoadingState = 'idle' | 'loading' | 'ready' | 'error'
+type NaturalSize = { w: number; h: number }
 
 type MoleculeSvgCacheValue = {
-  svg: string
-  zoomSvg: string
-  naturalSize: { w: number; h: number }
+  svgDataUri: string
+  zoomSvgDataUri: string
+  svgNaturalSize: NaturalSize
+  zoomNaturalSize: NaturalSize
 }
 
 type MoleculeSvgState = {
-  svg: string
-  zoomSvg: string
+  svgDataUri: string
+  zoomSvgDataUri: string
+  svgNaturalSize: NaturalSize
+  zoomNaturalSize: NaturalSize
   canZoom: boolean
 }
 
@@ -80,58 +78,50 @@ type RDKitHighlightDetails = {
 // 内存级缓存随刷新失效，大段 SVG 不写入持久化存储。
 const SVG_MAX_CACHE_SIZE = 100
 const svgCache = new Map<string, MoleculeSvgCacheValue>()
+const inFlightSvgRenders = new Map<string, Promise<MoleculeSvgCacheValue>>()
 const MOLECULE_RENDER_CONCURRENCY = 3
-const MOLECULE_RENDER_STAGGER_MS = 40
 const DUMMY_ATOM_SMARTS_PATTERN = /\[#0(:\d+)?\]/g
 
-let activeMoleculeRenderCount = 0
+let activeMainThreadRenderCount = 0
 type MoleculeRenderQueueItem<T = unknown> = {
   task: () => T | Promise<T>
   resolve: (value: T) => void
   reject: (reason?: unknown) => void
 }
-const moleculeRenderQueue: MoleculeRenderQueueItem[] = []
+const mainThreadRenderQueue: MoleculeRenderQueueItem[] = []
 
-function finishMoleculeRenderTask(): void {
-  activeMoleculeRenderCount -= 1
-  runNextMoleculeRenderTask()
+function finishMainThreadRenderTask(): void {
+  activeMainThreadRenderCount -= 1
+  runNextMainThreadRenderTask()
 }
 
-function executeMoleculeRenderTask(item: MoleculeRenderQueueItem): void {
-  activeMoleculeRenderCount += 1
-  window.setTimeout(() => {
-    Promise.resolve()
-      .then(item.task)
-      .then(item.resolve, item.reject)
-      .finally(finishMoleculeRenderTask)
-  }, MOLECULE_RENDER_STAGGER_MS)
+function executeMainThreadRenderTask(item: MoleculeRenderQueueItem): void {
+  activeMainThreadRenderCount += 1
+  Promise.resolve()
+    .then(item.task)
+    .then(item.resolve, item.reject)
+    .finally(finishMainThreadRenderTask)
 }
 
-function runNextMoleculeRenderTask(): void {
+function runNextMainThreadRenderTask(): void {
   while (
-    activeMoleculeRenderCount < MOLECULE_RENDER_CONCURRENCY &&
-    moleculeRenderQueue.length > 0
+    activeMainThreadRenderCount < MOLECULE_RENDER_CONCURRENCY &&
+    mainThreadRenderQueue.length > 0
   ) {
-    const item = moleculeRenderQueue.shift()
-    if (item) executeMoleculeRenderTask(item)
+    const item = mainThreadRenderQueue.shift()
+    if (item) executeMainThreadRenderTask(item)
   }
 }
 
-function enqueueMoleculeRender<T>(task: () => T | Promise<T>): Promise<T> {
+function enqueueMainThreadRender<T>(task: () => T | Promise<T>): Promise<T> {
   return new Promise((resolve, reject) => {
-    moleculeRenderQueue.push({ task, resolve, reject } as MoleculeRenderQueueItem)
-    runNextMoleculeRenderTask()
+    mainThreadRenderQueue.push({ task, resolve, reject } as MoleculeRenderQueueItem)
+    runNextMainThreadRenderTask()
   })
 }
 
-function processSvgId(str: string, id: string): string {
-  return str
-    .replaceAll(/id=['"](.+?)['"]/g, `id="${id}_$1"`)
-    .replaceAll(/url\(#(.+?)\)/g, `url(#${id}_$1)`)
-}
-
 // 从 RDKit 输出的 SVG 字符串中提取原始宽高，用于判断是否可放大。
-function extractNaturalSize(svgString: string): { w: number; h: number } {
+function extractNaturalSize(svgString: string): NaturalSize {
   const widthMatch = /width=['"]([\d.]+)(?:px)?['"]/.exec(svgString)
   const heightMatch = /height=['"]([\d.]+)(?:px)?['"]/.exec(svgString)
   return {
@@ -140,16 +130,9 @@ function extractNaturalSize(svgString: string): { w: number; h: number } {
   }
 }
 
-// 将 SVG 文本安全编码为 data URI，供 img 标签直接渲染。
+// 将 SVG 文本安全编码为 data URI，供 img 标签直接渲染并缓存复用。
 function svgToDataUri(svgString: string): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgString)}`
-}
-
-// 基于当前结构复杂度选择渲染延时，避免高复杂分子瞬时计算卡顿。
-function getMoleculeRenderDelay(smiles: string): number {
-  if (smiles.length > 45) return 250
-  if (smiles.length > 20) return 180
-  return 100
 }
 
 function hashString(value: string): string {
@@ -160,11 +143,12 @@ function hashString(value: string): string {
   return Math.abs(hash).toString(36)
 }
 
-// 生成缓存键，确保同一结构、尺寸与高亮查询下复用渲染结果。
+// 生成缓存键，确保同一结构、尺寸、高亮与渲染模式下复用编码结果。
 function createCacheKey(args: {
   smiles: string
   width: number
   height: number
+  inlineZoom: boolean
   highlightQuery?: string | null
   highlightQueryFormat?: StructureHighlightQueryFormat
   highlightMatchMode?: StructureHighlightMatchMode
@@ -173,6 +157,7 @@ function createCacheKey(args: {
     smiles,
     width,
     height,
+    inlineZoom,
     highlightQuery,
     highlightQueryFormat,
     highlightMatchMode,
@@ -181,30 +166,38 @@ function createCacheKey(args: {
   const highlightKey = normalizedHighlightQuery
     ? `${highlightMatchMode ?? 'substructure'}_${highlightQueryFormat ?? 'molblock'}_${hashString(normalizedHighlightQuery)}`
     : 'plain'
-  return `${smiles}_${width}_${height}_${highlightKey}`
+  const sizeKey = inlineZoom ? 'inline' : `${width}x${height}`
+  return `${smiles}_${sizeKey}_${highlightKey}`
+}
+
+function toMoleculeSvgState(
+  cached: MoleculeSvgCacheValue,
+  width: number,
+  height: number,
+): MoleculeSvgState {
+  return {
+    ...cached,
+    canZoom: cached.zoomNaturalSize.w > width || cached.zoomNaturalSize.h > height,
+  }
 }
 
 // 读取缓存并刷新 LRU 顺序，命中时直接返回可渲染数据。
 function readCachedSvgState(
   cacheKey: string,
-  componentId: string,
   width: number,
-  height: number
+  height: number,
 ): MoleculeSvgState | null {
   const cached = svgCache.get(cacheKey)
   if (!cached) return null
 
   svgCache.delete(cacheKey)
   svgCache.set(cacheKey, cached)
-  return {
-    svg: processSvgId(cached.svg, componentId),
-    zoomSvg: processSvgId(cached.zoomSvg, componentId),
-    canZoom: cached.naturalSize.w > width || cached.naturalSize.h > height,
-  }
+  return toMoleculeSvgState(cached, width, height)
 }
 
 // 写入渲染缓存并在超限时淘汰最早条目，控制内存上限。
 function writeCachedSvgState(cacheKey: string, value: MoleculeSvgCacheValue): void {
+  svgCache.delete(cacheKey)
   if (svgCache.size >= SVG_MAX_CACHE_SIZE) {
     const oldest = svgCache.keys().next()
     if (!oldest.done) {
@@ -214,8 +207,15 @@ function writeCachedSvgState(cacheKey: string, value: MoleculeSvgCacheValue): vo
   svgCache.set(cacheKey, value)
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+function encodeRenderedResult(result: MoleculeWorkerRenderResult): MoleculeSvgCacheValue {
+  const zoomSvgDataUri = svgToDataUri(result.zoomSvg)
+  const svgDataUri = result.svg === result.zoomSvg ? zoomSvgDataUri : svgToDataUri(result.svg)
+  return {
+    svgDataUri,
+    zoomSvgDataUri,
+    svgNaturalSize: result.svgNaturalSize,
+    zoomNaturalSize: result.zoomNaturalSize,
+  }
 }
 
 function parseRDKitHighlightDetails(rawDetails: string): RDKitHighlightDetails | null {
@@ -324,7 +324,7 @@ function getHighlightDetails(
 function createRDKitRenderOptions(
   width: number,
   height: number,
-  highlightDetails: RDKitHighlightDetails | null
+  highlightDetails: RDKitHighlightDetails | null,
 ) {
   const baseOptions = {
     width,
@@ -346,17 +346,27 @@ function createRDKitRenderOptions(
   }
 }
 
-// 调用 RDKit 产出基础图与放大图，并返回可复用的尺寸信息。
+// 仅在 Worker 不可用时作为主线程回退渲染。
 function renderMoleculeSvgWithRDKit(args: {
   rdkit: RDKitModule
   smiles: string
   width: number
   height: number
+  inlineZoom: boolean
   highlightQuery?: string | null
   highlightQueryFormat?: StructureHighlightQueryFormat
   highlightMatchMode?: StructureHighlightMatchMode
-}): MoleculeSvgCacheValue {
-  const { rdkit, smiles, width, height, highlightQuery, highlightQueryFormat, highlightMatchMode } = args
+}): MoleculeWorkerRenderResult {
+  const {
+    rdkit,
+    smiles,
+    width,
+    height,
+    inlineZoom,
+    highlightQuery,
+    highlightQueryFormat,
+    highlightMatchMode,
+  } = args
   let mol: Mol | null = null
   try {
     mol = rdkit.get_mol(smiles)
@@ -371,16 +381,71 @@ function renderMoleculeSvgWithRDKit(args: {
       highlightQueryFormat,
       highlightMatchMode,
     )
-    const renderOptions = createRDKitRenderOptions(width, height, highlightDetails)
-    const zoomOptions = createRDKitRenderOptions(-1, -1, highlightDetails)
-
-    const svg = mol.get_svg_with_highlights(JSON.stringify(renderOptions))
-    const zoomSvg = mol.get_svg_with_highlights(JSON.stringify(zoomOptions))
-    const naturalSize = extractNaturalSize(zoomSvg)
-    return { svg, zoomSvg, naturalSize }
+    const zoomSvg = mol.get_svg_with_highlights(
+      JSON.stringify(createRDKitRenderOptions(-1, -1, highlightDetails)),
+    )
+    const zoomNaturalSize = extractNaturalSize(zoomSvg)
+    if (inlineZoom) {
+      return { svg: zoomSvg, zoomSvg, svgNaturalSize: zoomNaturalSize, zoomNaturalSize }
+    }
+    const svg = mol.get_svg_with_highlights(
+      JSON.stringify(createRDKitRenderOptions(width, height, highlightDetails)),
+    )
+    return { svg, zoomSvg, svgNaturalSize: extractNaturalSize(svg), zoomNaturalSize }
   } finally {
     mol?.delete?.()
   }
+}
+
+async function renderAndCacheMoleculeSvg(args: {
+  cacheKey: string
+  smiles: string
+  width: number
+  height: number
+  inlineZoom: boolean
+  highlightQuery?: string | null
+  highlightQueryFormat?: StructureHighlightQueryFormat
+  highlightMatchMode?: StructureHighlightMatchMode
+}): Promise<MoleculeSvgCacheValue> {
+  const existing = inFlightSvgRenders.get(args.cacheKey)
+  if (existing) return existing
+
+  const task = (async () => {
+    const workerResult = await renderMoleculeSvgInWorker({
+      smiles: args.smiles,
+      width: args.width,
+      height: args.height,
+      includeBase: !args.inlineZoom,
+      includeZoom: true,
+      highlightQuery: args.highlightQuery,
+      highlightQueryFormat: args.highlightQueryFormat,
+      highlightMatchMode: args.highlightMatchMode,
+    })
+    let rawResult = workerResult
+    if (!rawResult) {
+      const rdkit = await loadRDKitModule()
+      rawResult = await enqueueMainThreadRender(() =>
+        renderMoleculeSvgWithRDKit({
+          rdkit,
+          smiles: args.smiles,
+          width: args.width,
+          height: args.height,
+          inlineZoom: args.inlineZoom,
+          highlightQuery: args.highlightQuery,
+          highlightQueryFormat: args.highlightQueryFormat,
+          highlightMatchMode: args.highlightMatchMode,
+        }),
+      )
+    }
+    const encoded = encodeRenderedResult(rawResult)
+    writeCachedSvgState(args.cacheKey, encoded)
+    return encoded
+  })().finally(() => {
+    inFlightSvgRenders.delete(args.cacheKey)
+  })
+
+  inFlightSvgRenders.set(args.cacheKey, task)
+  return task
 }
 
 // 基于 CAS 查询 SMILES，并同步维护加载态、错误态与渲染前置数据。
@@ -452,12 +517,20 @@ function useMoleculeSourceState(casNumber: string, smilesOverride?: string | nul
   return { smiles, loadingState, setLoadingState, error, setError }
 }
 
-// 根据 SMILES 渲染 SVG 并结合缓存/错误态回填视图数据。
+const EMPTY_SVG_STATE: MoleculeSvgState = {
+  svgDataUri: '',
+  zoomSvgDataUri: '',
+  svgNaturalSize: { w: 0, h: 0 },
+  zoomNaturalSize: { w: 0, h: 0 },
+  canZoom: false,
+}
+
+// 根据 SMILES 渲染 SVG 并结合缓存/并发去重回填视图数据。
 function useMoleculeSvgState(args: {
   smiles: string
   width: number
   height: number
-  componentId: string
+  inlineZoom: boolean
   highlightQuery?: string | null
   highlightQueryFormat?: StructureHighlightQueryFormat
   highlightMatchMode?: StructureHighlightMatchMode
@@ -468,16 +541,14 @@ function useMoleculeSvgState(args: {
     smiles,
     width,
     height,
-    componentId,
+    inlineZoom,
     highlightQuery,
     highlightQueryFormat,
     highlightMatchMode,
     setLoadingState,
     setError,
   } = args
-  const [svg, setSvg] = useState('')
-  const [zoomSvg, setZoomSvg] = useState('')
-  const [canZoom, setCanZoom] = useState(false)
+  const [svgState, setSvgState] = useState<MoleculeSvgState>(EMPTY_SVG_STATE)
 
   useEffect(() => {
     if (!smiles) return
@@ -487,53 +558,36 @@ function useMoleculeSvgState(args: {
       smiles,
       width,
       height,
+      inlineZoom,
       highlightQuery,
       highlightQueryFormat,
       highlightMatchMode,
     })
     setError('')
 
-    const applySvgState = (state: MoleculeSvgState) => {
-      setSvg(state.svg)
-      setZoomSvg(state.zoomSvg)
-      setCanZoom(state.canZoom)
-      setLoadingState('ready')
-    }
-
     const renderMolecule = async () => {
       try {
-        const cachedState = readCachedSvgState(cacheKey, componentId, width, height)
+        const cachedState = readCachedSvgState(cacheKey, width, height)
         if (cachedState) {
           if (!isActive) return
-          applySvgState(cachedState)
+          setSvgState(cachedState)
+          setLoadingState('ready')
           return
         }
 
-        const rdkit = await loadRDKitModule()
-        await sleep(getMoleculeRenderDelay(smiles))
-        if (!isActive) return
-
-        const rendered = await enqueueMoleculeRender<MoleculeSvgCacheValue | null>(() => {
-          if (!isActive) return null
-          return renderMoleculeSvgWithRDKit({
-            rdkit,
-            smiles,
-            width,
-            height,
-            highlightQuery,
-            highlightQueryFormat,
-            highlightMatchMode,
-          })
+        const encoded = await renderAndCacheMoleculeSvg({
+          cacheKey,
+          smiles,
+          width,
+          height,
+          inlineZoom,
+          highlightQuery,
+          highlightQueryFormat,
+          highlightMatchMode,
         })
-        if (!rendered) return
-        writeCachedSvgState(cacheKey, rendered)
         if (!isActive) return
-
-        applySvgState({
-          svg: processSvgId(rendered.svg, componentId),
-          zoomSvg: processSvgId(rendered.zoomSvg, componentId),
-          canZoom: rendered.naturalSize.w > width || rendered.naturalSize.h > height,
-        })
+        setSvgState(toMoleculeSvgState(encoded, width, height))
+        setLoadingState('ready')
       } catch (err) {
         if (!isActive) return
         setError(err instanceof Error ? err.message : '结构式渲染失败')
@@ -549,7 +603,7 @@ function useMoleculeSvgState(args: {
     smiles,
     width,
     height,
-    componentId,
+    inlineZoom,
     highlightQuery,
     highlightQueryFormat,
     highlightMatchMode,
@@ -559,10 +613,10 @@ function useMoleculeSvgState(args: {
 
   if (!smiles) {
     // CAS 切换后先清空旧图，避免下一次查询完成前短暂闪出上一条结构。
-    return { svg: '', zoomSvg: '', canZoom: false }
+    return EMPTY_SVG_STATE
   }
 
-  return { svg, zoomSvg, canZoom }
+  return svgState
 }
 
 // 统一管理悬浮放大层交互，保持主组件只关心渲染组合。
@@ -671,7 +725,8 @@ function MoleculeErrorView(props: {
 function MoleculePreview(props: {
   width: number
   height: number
-  svg: string
+  svgDataUri: string
+  naturalSize: NaturalSize
   filterClass: string
   canZoom: boolean
   casNumber: string
@@ -679,11 +734,25 @@ function MoleculePreview(props: {
   referenceProps: HTMLAttributes<HTMLDivElement>
   tooltipSideOffset?: number
   animateInline?: boolean
-  enlarged?: boolean
 }) {
-  const { width, height, svg, filterClass, canZoom, casNumber, setReference, referenceProps, tooltipSideOffset, animateInline, enlarged } = props
-  const naturalSize = extractNaturalSize(svg)
-  const imageScale = Math.min(1, Math.max(0, width - 16) / Math.max(1, naturalSize.w), Math.max(0, height - 16) / Math.max(1, naturalSize.h))
+  const {
+    width,
+    height,
+    svgDataUri,
+    naturalSize,
+    filterClass,
+    canZoom,
+    casNumber,
+    setReference,
+    referenceProps,
+    tooltipSideOffset,
+    animateInline,
+  } = props
+  const imageScale = Math.min(
+    1,
+    Math.max(0, width - 16) / Math.max(1, naturalSize.w),
+    Math.max(0, height - 16) / Math.max(1, naturalSize.h),
+  )
 
   // 打开 ChemicalBook 详情页，保持原有点击行为不变。
   const handleClick = () => {
@@ -691,7 +760,7 @@ function MoleculePreview(props: {
       window.open(
         `https://www.chemicalbook.com/CAS_${casNumber}.htm`,
         '_blank',
-        'noopener,noreferrer'
+        'noopener,noreferrer',
       )
     }
   }
@@ -707,21 +776,19 @@ function MoleculePreview(props: {
           style={{ width, height, transition: animateInline ? 'width 200ms, height 200ms' : undefined }}
         >
           {animateInline ? (
-            <motion.img
-              src={svgToDataUri(svg)}
+            <img
+              src={svgDataUri}
               alt="分子结构"
               className="block shrink-0 object-contain"
-              initial={false}
-              animate={{
+              style={{
                 width: naturalSize.w * imageScale,
                 height: naturalSize.h * imageScale,
-                ...(enlarged ? inlineZoomAnimation : inlineRestAnimation),
+                transition: INLINE_IMAGE_TRANSITION,
               }}
-              transition={{ duration: moleculeTransition.duration / 1000, ease: moleculeEase }}
               draggable={false}
             />
           ) : (
-            <img src={svgToDataUri(svg)} alt="分子结构" className="max-w-full max-h-full" draggable={false} />
+            <img src={svgDataUri} alt="分子结构" className="max-w-full max-h-full" draggable={false} />
           )}
         </div>
       </TooltipTrigger>
@@ -739,7 +806,7 @@ function MoleculeZoomPortal(props: {
   transitionStyles: CSSProperties
   width: number
   height: number
-  zoomSvg: string
+  zoomSvgDataUri: string
   filterClass: string
   isDark?: boolean
 }) {
@@ -751,7 +818,7 @@ function MoleculeZoomPortal(props: {
     transitionStyles,
     width,
     height,
-    zoomSvg,
+    zoomSvgDataUri,
     filterClass,
     isDark,
   } = props
@@ -798,7 +865,7 @@ function MoleculeZoomPortal(props: {
       >
         <div className={`w-full h-full flex items-center justify-center [&>svg]:max-w-full! [&>svg]:h-auto! ${filterClass}`}>
           <img
-            src={svgToDataUri(zoomSvg)}
+            src={zoomSvgDataUri}
             alt="分子结构放大图"
             className="max-w-full h-auto"
             draggable={false}
@@ -806,21 +873,41 @@ function MoleculeZoomPortal(props: {
         </div>
       </MoleculeSurface>
     </div>,
-    document.body
+    document.body,
   )
 }
 
-function getInlinePreview(inlineZoom: boolean | undefined, enlarged: boolean, preview: {
-  width: number; height: number; svg: string; zoomSvg: string
-}) {
+function getInlinePreview(
+  inlineZoom: boolean,
+  enlarged: boolean,
+  preview: {
+    width: number
+    height: number
+    svgState: MoleculeSvgState
+  },
+) {
+  const { svgState } = preview
   if (inlineZoom && enlarged) {
-    const naturalSize = extractNaturalSize(preview.zoomSvg)
+    const naturalSize = svgState.zoomNaturalSize
     const width = Math.max(preview.width, naturalSize.w + 16)
     const height = Math.max(preview.height, naturalSize.h + 16)
-    const scale = Math.max(0, Math.min(1, (window.innerWidth - 40) / width, (window.innerHeight - 40) / height))
-    return { width: width * scale, height: height * scale, svg: preview.zoomSvg }
+    const scale = Math.max(
+      0,
+      Math.min(1, (window.innerWidth - 40) / width, (window.innerHeight - 40) / height),
+    )
+    return {
+      width: width * scale,
+      height: height * scale,
+      svgDataUri: svgState.zoomSvgDataUri,
+      naturalSize,
+    }
   }
-  return { width: preview.width, height: preview.height, svg: inlineZoom ? preview.zoomSvg : preview.svg }
+  return {
+    width: preview.width,
+    height: preview.height,
+    svgDataUri: inlineZoom ? svgState.zoomSvgDataUri : svgState.svgDataUri,
+    naturalSize: inlineZoom ? svgState.zoomNaturalSize : svgState.svgNaturalSize,
+  }
 }
 
 // 仅在桌面端渲染 CAS 对应分子结构，并在可放大时提供悬浮放大预览。
@@ -833,27 +920,25 @@ function DesktopMoleculeStructure({
   highlightQuery,
   highlightQueryFormat,
   highlightMatchMode,
-  inlineZoom,
+  inlineZoom = false,
   tooltipSideOffset,
 }: Readonly<MoleculeStructureProps>) {
-  const componentId = useId().replaceAll(':', '')
   const { smiles, loadingState, setLoadingState, error, setError } =
     useMoleculeSourceState(casNumber, smilesOverride)
-  const { svg, zoomSvg, canZoom } =
-    useMoleculeSvgState({
-      smiles,
-      width,
-      height,
-      componentId,
-      highlightQuery,
-      highlightQueryFormat,
-      highlightMatchMode,
-      setLoadingState,
-      setError,
-    })
-  const zoom = useMoleculeZoom(canZoom)
+  const svgState = useMoleculeSvgState({
+    smiles,
+    width,
+    height,
+    inlineZoom,
+    highlightQuery,
+    highlightQueryFormat,
+    highlightMatchMode,
+    setLoadingState,
+    setError,
+  })
+  const zoom = useMoleculeZoom(svgState.canZoom)
   const filterClass = getFilterClass(isDark)
-  const preview = getInlinePreview(inlineZoom, zoom.isOpen, { width, height, svg, zoomSvg })
+  const preview = getInlinePreview(inlineZoom, zoom.isOpen, { width, height, svgState })
 
   if (!casNumber) return null
   if (loadingState === 'loading') {
@@ -876,32 +961,32 @@ function DesktopMoleculeStructure({
       />
     )
   }
-  if (!svg) return null
+  if (!svgState.svgDataUri) return null
 
   return (
     <>
       <MoleculePreview
         width={preview.width}
         height={preview.height}
-        svg={preview.svg}
+        svgDataUri={preview.svgDataUri}
+        naturalSize={preview.naturalSize}
         filterClass={filterClass}
-        canZoom={canZoom}
+        canZoom={svgState.canZoom}
         casNumber={casNumber}
         setReference={zoom.refs.setReference}
         referenceProps={zoom.getReferenceProps()}
         tooltipSideOffset={tooltipSideOffset}
         animateInline={inlineZoom}
-        enlarged={zoom.isOpen}
       />
       <MoleculeZoomPortal
-        shouldRender={!inlineZoom && zoom.isMounted && canZoom}
+        shouldRender={!inlineZoom && zoom.isMounted && svgState.canZoom}
         setFloating={zoom.refs.setFloating}
         floatingProps={zoom.getFloatingProps()}
         floatingStyles={zoom.floatingStyles}
         transitionStyles={zoom.transitionStyles}
         width={width}
         height={height}
-        zoomSvg={zoomSvg}
+        zoomSvgDataUri={svgState.zoomSvgDataUri}
         filterClass={filterClass}
         isDark={isDark}
       />

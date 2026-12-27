@@ -8,10 +8,14 @@ import { defineConfig, type Plugin, type PluginOption } from 'vite'
 
 const chunkGroups: Record<string, string[]> = {
   'vendor-react': ['react', 'react-dom', 'react-router-dom'],
+  'vendor-tanstack': ['@tanstack/react-query', '@tanstack/react-virtual'],
   'vendor-ui': ['@tanstack/react-table', 'lucide-react', 'clsx', 'tailwind-merge', 'class-variance-authority'],
   'vendor-form': ['react-hook-form', '@hookform/resolvers', 'valibot'],
   'vendor-utils': ['axios', 'dayjs', 'zustand'],
+  'vendor-pinyin': ['pinyin-pro'],
+  'vendor-sentry': ['@sentry/react'],
   'vendor-rdkit': ['@rdkit/rdkit'],
+  'vendor-ketcher': ['ketcher-react', 'ketcher-core'],
   'vendor-radix': [
     '@radix-ui/react-dialog',
     '@radix-ui/react-dropdown-menu',
@@ -95,8 +99,38 @@ function createDualCompressionPlugin(): Plugin {
   }
 }
 
+function createKetcherTrimPlugin(): Plugin {
+  const emptyMacromoleculesPath = path.resolve(
+    __dirname,
+    './src/components/chem/stubs/EmptyMacromoleculesEditor.ts',
+  )
+  const emptyMiewPath = path.resolve(
+    __dirname,
+    './src/components/chem/stubs/EmptyMiew.ts',
+  )
+
+  return {
+    name: 'app:ketcher-trim',
+    enforce: 'pre',
+    resolveId(source, importer) {
+      if (source === 'miew-react') {
+        return emptyMiewPath
+      }
+      if (
+        importer &&
+        importer.replace(/\\/g, '/').includes('/node_modules/ketcher-react/') &&
+        /^\.\/index\.modern-[a-f0-9]+(?:\.js)?$/.test(source)
+      ) {
+        return emptyMacromoleculesPath
+      }
+      return null
+    },
+  }
+}
+
 function createPlugins(): PluginOption[] {
   const plugins: PluginOption[] = [
+    createKetcherTrimPlugin(),
     react(),
     createDualCompressionPlugin(),
   ]

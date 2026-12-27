@@ -3,8 +3,12 @@ import {
   autoUpdate, flip, FloatingPortal, offset, safePolygon, shift, size,
   useDismiss, useFloating, useHover, useInteractions, useRole, useTransitionStyles,
 } from '@floating-ui/react'
-import { MoleculeStructure, MoleculeSurface } from '@/components/ui/MoleculeStructure'
+import { LazyMoleculeStructure } from '@/components/ui/LazyMoleculeStructure'
+import { preloadMoleculeStructure } from '@/lib/moleculePreload'
+import { MoleculeSurface } from '@/components/ui/MoleculeSurface'
 import { useIsMobile } from '@/hooks/useMobile'
+import { querySmiles } from '@/lib/chemicalProperties'
+import { preloadRDKitModule } from '@/lib/rdkitLoader'
 import { isSpecialCasValue } from '@/lib/validationSchemas'
 
 /** 复用分子结构的查询、渲染缓存与悬浮放大，只在需要预览时挂载。 */
@@ -63,9 +67,19 @@ function DesktopMoleculeHoverPreview({ casNumber, children }: Readonly<{
     close: { opacity: 0, transform: 'none' },
   })
 
+  const handlePreload = () => {
+    preloadMoleculeStructure()
+    querySmiles(casNumber).catch(() => undefined)
+    preloadRDKitModule().catch(() => undefined)
+  }
+
   return (
     <>
-      <div ref={setReference} className="block min-w-0" {...getReferenceProps()}>
+      <div
+        ref={setReference}
+        className="block min-w-0"
+        {...getReferenceProps({ onPointerEnter: handlePreload })}
+      >
         {children}
       </div>
       {isMounted && (
@@ -81,7 +95,7 @@ function DesktopMoleculeHoverPreview({ casNumber, children }: Readonly<{
               style={{ ...transitionStyles, maxWidth: 'inherit', maxHeight: 'inherit', pointerEvents: visible ? 'auto' : 'none' }}
               className="overflow-auto p-2 text-popover-foreground"
             >
-              <MoleculeStructure casNumber={casNumber} width={240} height={160} inlineZoom tooltipSideOffset={16} />
+              <LazyMoleculeStructure casNumber={casNumber} width={240} height={160} inlineZoom tooltipSideOffset={16} />
             </MoleculeSurface>
           </div>
         </FloatingPortal>

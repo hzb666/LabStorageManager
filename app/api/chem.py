@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from datetime import datetime
 from time import perf_counter
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,6 +25,17 @@ from app.models.compound_structure import (
 from app.models.structure_index import StructureResolutionJob, StructureResolutionJobState
 from app.services.api_utils import normalize_pagination
 from app.services.cas_utils import normalize_cas
+from app.services.ketcher_rdkit_service import (
+    MIME_MOL,
+    aromatize_structure,
+    calculate_properties,
+    check_structure,
+    convert_structure,
+    dearomatize_structure,
+    get_inchikey,
+    layout_structure,
+    toggle_explicit_hydrogens,
+)
 from app.services.search_query_log_service import buffer_search_log
 from app.services.structure_cache_repo import get_structure_cache
 from app.services.structure_cache_workflow import (
@@ -627,3 +638,106 @@ def search_substructure(
         index=index_status,
         results=results,
     )
+
+
+class KetcherConvertRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    struct: str = Field(max_length=STRUCTURE_MOLBLOCK_MAX_LENGTH)
+    output_format: str = Field(min_length=1, max_length=100)
+    input_format: str | None = Field(default=None, max_length=100)
+    options: dict[str, Any] | None = None
+
+
+class KetcherStructRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    struct: str = Field(max_length=STRUCTURE_MOLBLOCK_MAX_LENGTH)
+    input_format: str | None = Field(default=None, max_length=100)
+
+
+class KetcherToggleHydrogensRequest(KetcherStructRequest):
+    mode: Literal["auto", "fold", "unfold"] = "auto"
+
+
+class KetcherStructResponse(BaseModel):
+    struct: str
+    format: str
+
+
+def _run_ketcher_op(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+ketcher_router = APIRouter(
+    prefix="/ketcher",
+    dependencies=[Depends(get_current_user), Depends(ensure_structure_feature_enabled)],
+)
+
+
+@ketcher_router.post("/convert", response_model=KetcherStructResponse)
+def ketcher_convert(payload: KetcherConvertRequest) -> KetcherStructResponse:
+    converted, fmt = _run_ketcher_op(
+        convert_structure,
+        payload.struct,
+        output_format=payload.output_format,
+        input_format=payload.input_format,
+        options=payload.options,
+    )
+    return KetcherStructResponse(struct=converted, format=fmt)
+
+
+@ketcher_router.post("/layout", response_model=KetcherStructResponse)
+def ketcher_layout(payload: KetcherStructRequest) -> KetcherStructResponse:
+    molblock = _run_ketcher_op(layout_structure, payload.struct, input_format=payload.input_format)
+    return KetcherStructResponse(struct=molblock, format=MIME_MOL)
+
+
+@ketcher_router.post("/aromatize", response_model=KetcherStructResponse)
+def ketcher_aromatize(payload: KetcherStructRequest) -> KetcherStructResponse:
+    molblock = _run_ketcher_op(
+        aromatize_structure, payload.struct, input_format=payload.input_format
+    )
+    return KetcherStructResponse(struct=molblock, format=MIME_MOL)
+
+
+@ketcher_router.post("/dearomatize", response_model=KetcherStructResponse)
+def ketcher_dearomatize(payload: KetcherStructRequest) -> KetcherStructResponse:
+    molblock = _run_ketcher_op(
+        dearomatize_structure, payload.struct, input_format=payload.input_format
+    )
+    return KetcherStructResponse(struct=molblock, format=MIME_MOL)
+
+
+@ketcher_router.post("/toggle-hydrogens", response_model=KetcherStructResponse)
+def ketcher_toggle_hydrogens(payload: KetcherToggleHydrogensRequest) -> KetcherStructResponse:
+    molblock = _run_ketcher_op(
+        toggle_explicit_hydrogens,
+        payload.struct,
+        mode=payload.mode,
+        input_format=payload.input_format,
+    )
+    return KetcherStructResponse(struct=molblock, format=MIME_MOL)
+
+
+@ketcher_router.post("/calculate")
+def ketcher_calculate(payload: KetcherStructRequest) -> dict[str, str | float]:
+    return _run_ketcher_op(calculate_properties, payload.struct, input_format=payload.input_format)
+
+
+@ketcher_router.post("/check")
+def ketcher_check(payload: KetcherStructRequest) -> dict[str, str]:
+    return _run_ketcher_op(check_structure, payload.struct, input_format=payload.input_format)
+
+
+@ketcher_router.post("/inchikey")
+def ketcher_inchikey(payload: KetcherStructRequest) -> dict[str, str]:
+    return {
+        "inchikey": _run_ketcher_op(get_inchikey, payload.struct, input_format=payload.input_format)
+    }
+
+
+router.include_router(ketcher_router)

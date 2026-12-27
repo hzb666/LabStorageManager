@@ -12,7 +12,7 @@ import { useNavigate, useSearchParams } from 'react-router-dom'
 import { Button } from '@/components/ui/Button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/Dialog'
 import { LoadingButton } from '@/components/ui/LoadingButton'
-import { MoleculeStructure } from '@/components/ui/MoleculeStructure'
+import { LazyMoleculeStructure } from '@/components/ui/LazyMoleculeStructure'
 import { toast } from '@/lib/toast'
 
 import { BaseForm } from '@/components/BaseForm'
@@ -139,6 +139,9 @@ type PendingStructureSearchClose = {
 
 const columnHelper = createColumnHelper<InventoryItem>()
 const loadStructureSearchDialog = () => import('@/components/chem/StructureSearchDialog')
+const preloadStructureSearchDialog = () => {
+  loadStructureSearchDialog().catch(() => undefined)
+}
 const loadStructureCacheManagerDialog = () => import('@/components/chem/StructureCacheManagerDialog')
 const StructureSearchDialog = React.lazy(loadStructureSearchDialog)
 const StructureCacheManagerDialog = React.lazy(loadStructureCacheManagerDialog)
@@ -671,7 +674,7 @@ function InventoryExpandedRow({
   return (
     <div className="flex min-h-[124px] flex-col gap-4 border-b border-border p-3 md:flex-row">
       <div className="hidden shrink-0 md:block">
-        <MoleculeStructure
+        <LazyMoleculeStructure
           casNumber={item.cas_number}
           width={150}
           height={100}
@@ -833,6 +836,7 @@ function useDeferredStructureDialogClose() {
 
 function useInventoryStructureEditor() {
   const [structureDialogOpen, setStructureDialogOpen] = useState(false)
+  const [structureDialogMounted, setStructureDialogMounted] = useState(false)
   const [manualEditTarget, setManualEditTarget] = useState<ManualStructureEditTarget | null>(null)
   const [structureFilter, setStructureFilter] = useState<StructureInventoryFilter | null>(null)
   const [structureDraftMolblock, setStructureDraftMolblock] = useState<string | null>(null)
@@ -890,12 +894,14 @@ function useInventoryStructureEditor() {
   ) => {
     manualSavedHandlerRef.current = onSaved
     setManualEditTarget({ casNumber: cache.cas_number, molblock: cache.molblock })
+    setStructureDialogMounted(true)
     setStructureDialogOpen(true)
   }, [])
 
   const handleOpenStructureDialog = useCallback(() => {
     manualSavedHandlerRef.current = null
     setManualEditTarget(null)
+    setStructureDialogMounted(true)
     setStructureDialogOpen(true)
   }, [])
 
@@ -929,6 +935,7 @@ function useInventoryStructureEditor() {
     handleStructureDraftChange,
     handleStructureResults,
     manualEditTarget,
+    structureDialogMounted,
     structureDialogOpen,
     structureDraftMolblock,
     structureExtraParams,
@@ -1123,6 +1130,7 @@ function InventoryStructureSearchDialog({
     >
       <StructureSearchDialog
         open={structureEditor.structureDialogOpen}
+        keepMounted
         initialMolblock={initialMolblock}
         manualEditTarget={structureEditor.manualEditTarget}
         onDraftChange={structureEditor.handleStructureDraftChange}
@@ -1198,17 +1206,15 @@ function useInventoryBorrowController({
   }
 }
 
-function useInventoryChemistryResources(structureDialogOpen: boolean) {
+function useInventoryChemistryResources(
+  structureDialogOpen: boolean,
+  structureDialogMounted: boolean,
+) {
   const inventoryReadOnly = useInventoryReadOnly()
   const isMobile = useIsMobile()
   const structureToolsEnabled = structureSearchEnabled && !isMobile && !inventoryReadOnly
 
   useIdlePreload(preloadRDKitModule, !isMobile)
-  useIdlePreload(
-    loadStructureSearchDialog,
-    structureToolsEnabled,
-    STRUCTURE_DIALOG_PREWARM_TIMEOUT_MS,
-  )
   useIdlePreload(
     loadStructureCacheManagerDialog,
     structureSearchEnabled && !inventoryReadOnly,
@@ -1217,7 +1223,7 @@ function useInventoryChemistryResources(structureDialogOpen: boolean) {
 
   return {
     isMobile,
-    shouldRenderStructureDialog: structureToolsEnabled && structureDialogOpen,
+    shouldRenderStructureDialog: structureToolsEnabled && (structureDialogMounted || structureDialogOpen),
     structureToolsEnabled,
   }
 }
@@ -1239,6 +1245,28 @@ function canUserManageInventory(readOnly: boolean, role: UserRole | null | undef
   return !readOnly && canWriteNonPublicData(role)
 }
 
+function StructureSearchActionButton({
+  hasFilter,
+  onClick,
+}: Readonly<{
+  hasFilter: boolean
+  onClick: () => void
+}>) {
+  return (
+    <Button
+      type="button"
+      variant="modern"
+      size="lg"
+      onClick={onClick}
+      onPointerEnter={preloadStructureSearchDialog}
+      onFocus={preloadStructureSearchDialog}
+    >
+      <ScanSearch className="size-4" />
+      {hasFilter ? '重新绘制' : '结构检索'}
+    </Button>
+  )
+}
+
 export function InventoryPage() {
   const inventoryReadOnly = useInventoryReadOnly()
   const queryClient = useQueryClient()
@@ -1255,7 +1283,10 @@ export function InventoryPage() {
   )
   const procedureInventoryAvailability = useProcedureInventoryAvailability(procedureSearchResult)
   const { handleClearStructureFilter, structureFilter } = structureEditor
-  const chemistryResources = useInventoryChemistryResources(structureEditor.structureDialogOpen)
+  const chemistryResources = useInventoryChemistryResources(
+    structureEditor.structureDialogOpen,
+    structureEditor.structureDialogMounted,
+  )
   const loadInventory = useCallback(async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['inventory'] }, { throwOnError: true }),
@@ -1372,10 +1403,10 @@ export function InventoryPage() {
         disableExpandedRowAnimation={Boolean(structureEditor.structureFilter)}
         searchActions={
           chemistryResources.structureToolsEnabled ? (
-            <Button type="button" variant="modern" size="lg" onClick={structureEditor.handleOpenStructureDialog}>
-              <ScanSearch className="size-4" />
-              {structureEditor.structureFilter ? '重新绘制' : '结构检索'}
-            </Button>
+            <StructureSearchActionButton
+              hasFilter={Boolean(structureEditor.structureFilter)}
+              onClick={structureEditor.handleOpenStructureDialog}
+            />
           ) : undefined
         }
         emptyText={structureEditor.structureFilter ? '没有匹配结构的库存' : '暂无数据'}

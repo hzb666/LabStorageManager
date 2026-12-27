@@ -84,22 +84,24 @@ async function exportCurrentMolblock(ketcher: Ketcher): Promise<string> {
 async function trySaveStructureDraft(
   ketcher: Ketcher | null,
   onDraftChange?: (molblock: string | null) => void,
-): Promise<void> {
-  if (!ketcher) return
+): Promise<string | null> {
+  if (!ketcher) return null
   try {
     const molblock = await exportCurrentMolblock(ketcher)
     onDraftChange?.(molblock || null)
+    return molblock || ''
   } catch {
     // Draft export failure should not block dialog close.
+    return null
   }
 }
 
 async function createExportedQuery(
-  ketcher: Ketcher,
+  molblockPromise: Promise<string>,
   query: string,
   format: StructureQueryFormat,
 ): Promise<ExportedStructureQuery> {
-  const molblock = await exportCurrentMolblock(ketcher)
+  const molblock = await molblockPromise
   if (!molblock) {
     throw new Error('请先绘制查询结构')
   }
@@ -108,11 +110,12 @@ async function createExportedQuery(
 
 async function tryExportExactRGroupQuery(
   ketcher: Ketcher,
+  molblockPromise: Promise<string>,
 ): Promise<ExportedStructureQuery | null> {
   try {
     const smarts = normalizeExportedQuery(await ketcher.getSmarts())
     if (smarts && hasSimpleWildcardAtom(smarts)) {
-      return createExportedQuery(ketcher, smarts, 'smarts')
+      return createExportedQuery(molblockPromise, smarts, 'smarts')
     }
   } catch {
     // 精确检索只有检测到简单 R/wildcard 时才走 SMARTS，其余保持普通精确检索。
@@ -122,6 +125,7 @@ async function tryExportExactRGroupQuery(
 
 async function tryExportSmilesQuery(
   ketcher: Ketcher,
+  molblockPromise: Promise<string>,
   matchMode: StructureSearchMode,
 ): Promise<ExportedStructureQuery | null> {
   try {
@@ -130,9 +134,9 @@ async function tryExportSmilesQuery(
       return null
     }
     if (matchMode === 'exact' && hasSimpleWildcardAtom(smiles)) {
-      return createExportedQuery(ketcher, smiles, 'smarts')
+      return createExportedQuery(molblockPromise, smiles, 'smarts')
     }
-    return createExportedQuery(ketcher, smiles, 'smiles')
+    return createExportedQuery(molblockPromise, smiles, 'smiles')
   } catch {
     // 普通绘图优先走 SMILES，避免 Ketcher SMARTS 把普通芳香环导成过窄查询。
     return null
@@ -141,11 +145,12 @@ async function tryExportSmilesQuery(
 
 async function tryExportSubstructureSmartsQuery(
   ketcher: Ketcher,
+  molblockPromise: Promise<string>,
 ): Promise<ExportedStructureQuery | null> {
   try {
     const smarts = normalizeExportedQuery(await ketcher.getSmarts())
     if (smarts) {
-      return createExportedQuery(ketcher, smarts, 'smarts')
+      return createExportedQuery(molblockPromise, smarts, 'smarts')
     }
   } catch {
     // SMARTS 导出失败时继续用 MolBlock，避免让编辑器格式差异阻断查询。
@@ -161,26 +166,30 @@ async function exportStructureQuery(
     throw new Error('结构编辑器仍在加载，请稍后再试')
   }
 
+  // 与 SMILES/SMARTS 并行导出 v3000 molblock，减少一次后端 RDKit 串行往返。
+  const molblockPromise = exportCurrentMolblock(ketcher)
+  molblockPromise.catch(() => undefined)
+
   if (matchMode === 'exact') {
-    const rGroupQuery = await tryExportExactRGroupQuery(ketcher)
+    const rGroupQuery = await tryExportExactRGroupQuery(ketcher, molblockPromise)
     if (rGroupQuery) {
       return rGroupQuery
     }
   }
 
-  const smilesQuery = await tryExportSmilesQuery(ketcher, matchMode)
+  const smilesQuery = await tryExportSmilesQuery(ketcher, molblockPromise, matchMode)
   if (smilesQuery) {
     return smilesQuery
   }
 
   if (matchMode === 'substructure') {
-    const smartsQuery = await tryExportSubstructureSmartsQuery(ketcher)
+    const smartsQuery = await tryExportSubstructureSmartsQuery(ketcher, molblockPromise)
     if (smartsQuery) {
       return smartsQuery
     }
   }
 
-  const molblock = normalizeExportedQuery(await ketcher.getMolfile('v3000'))
+  const molblock = normalizeExportedQuery(await molblockPromise)
   if (!molblock) {
     throw new Error('请先绘制查询结构')
   }
@@ -326,8 +335,9 @@ function useKetcherMoleculeLoader(params: {
     targetKey: string,
   ) => {
     const loadTarget = () => {
-      loadedManualKeyRef.current = targetKey
-      loadMolecule(target.molblock ?? '', 'manual')
+      loadMolecule(target.molblock ?? '', 'manual').then((ok) => {
+        if (ok) loadedManualKeyRef.current = targetKey
+      })
     }
     if (loadedModeRef.current === 'manual') {
       loadTarget()
@@ -391,14 +401,37 @@ function useKetcherMoleculeLoader(params: {
     loadManualMolecule(manualEditTarget, manualTargetKey)
   }, [editorReady, loadManualMolecule, manualEditTarget, manualTargetKey, open])
 
+  const markSearchMolblockLoaded = useCallback((molblock: string | null) => {
+    loadedModeRef.current = 'search'
+    loadedSearchMolblockRef.current = molblock
+  }, [])
+
   useEffect(() => {
-    if (!open || !editorReady || manualEditTarget || loadedModeRef.current !== 'manual') return
-    loadedManualKeyRef.current = null
-    loadMolecule(initialMolblock ?? searchMolblockBeforeManualRef.current ?? '', 'search')
-    searchMolblockBeforeManualRef.current = null
+    if (!open) {
+      if (loadedModeRef.current === 'manual') {
+        loadedManualKeyRef.current = null
+      }
+      return
+    }
+    if (!editorReady || manualEditTarget) return
+    const nextMolblock = initialMolblock ?? ''
+    if (loadedModeRef.current === 'manual') {
+      const restoredMolblock = initialMolblock ?? searchMolblockBeforeManualRef.current ?? ''
+      loadedManualKeyRef.current = null
+      searchMolblockBeforeManualRef.current = null
+      loadMolecule(restoredMolblock, 'search').then((ok) => {
+        if (ok) loadedSearchMolblockRef.current = restoredMolblock
+      })
+      return
+    }
+    if (nextMolblock !== (loadedSearchMolblockRef.current ?? '')) {
+      loadMolecule(nextMolblock, 'search').then((ok) => {
+        if (ok) loadedSearchMolblockRef.current = nextMolblock
+      })
+    }
   }, [editorReady, initialMolblock, loadMolecule, manualEditTarget, open])
 
-  return { ketcherRef, editorReady, handleEditorInit }
+  return { ketcherRef, editorReady, handleEditorInit, markSearchMolblockLoaded }
 }
 
 export function StructureSearchDialog({
@@ -417,7 +450,7 @@ export function StructureSearchDialog({
   const [savingManual, setSavingManual] = useSubmissionState()
   const [error, setError] = useState<string | null>(null)
 
-  const { ketcherRef, editorReady, handleEditorInit } = useKetcherMoleculeLoader({
+  const { ketcherRef, editorReady, handleEditorInit, markSearchMolblockLoaded } = useKetcherMoleculeLoader({
     open,
     manualEditTarget,
     manualTargetKey,
@@ -431,18 +464,21 @@ export function StructureSearchDialog({
 
   const handleDialogOpenChange = useCallback((nextOpen: boolean) => {
     if (nextOpen) {
+      setError(null)
       onOpenChange(true)
       return
     }
+    setError(null)
     if (manualEditTarget) {
       onOpenChange(false)
       return
     }
 
-    trySaveStructureDraft(ketcherRef.current, onDraftChange).then(() => {
+    trySaveStructureDraft(ketcherRef.current, onDraftChange).then((savedMolblock) => {
+      markSearchMolblockLoaded(savedMolblock)
       onOpenChange(false)
     })
-  }, [ketcherRef, manualEditTarget, onDraftChange, onOpenChange])
+  }, [ketcherRef, manualEditTarget, markSearchMolblockLoaded, onDraftChange, onOpenChange])
 
   const handleSearch = useCallback(async (matchMode: StructureSearchMode) => {
     setError(null)
@@ -456,6 +492,7 @@ export function StructureSearchDialog({
         limit: DEFAULT_SEARCH_LIMIT,
         only_in_stock: false,
       })
+      markSearchMolblockLoaded(exported.molblock)
       await onResults(payload, matchMode, exported.molblock, exported.query, exported.format)
       onOpenChange(false)
     } catch (searchError) {
@@ -465,7 +502,7 @@ export function StructureSearchDialog({
     } finally {
       setSearchingMode(null)
     }
-  }, [ketcherRef, onOpenChange, onResults])
+  }, [ketcherRef, markSearchMolblockLoaded, onOpenChange, onResults])
 
   const handleManualSave = useCallback(async () => {
     if (!manualEditTarget) return

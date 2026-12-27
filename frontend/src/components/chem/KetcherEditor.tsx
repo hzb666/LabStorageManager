@@ -3,20 +3,24 @@ import type { RefObject } from 'react'
 import type { Ketcher } from 'ketcher-core'
 import { Editor } from 'ketcher-react'
 import type { ButtonsConfig } from 'ketcher-react'
-import { StandaloneStructServiceProvider } from 'ketcher-standalone'
+import { RdkitStructServiceProvider } from '@/lib/rdkitStructServiceProvider'
 import 'ketcher-react/dist/index.css'
 import './KetcherEditor.css'
 
-const structServiceProvider = new StandaloneStructServiceProvider()
+const structServiceProvider = new RdkitStructServiceProvider()
 const KETCHER_IMAGE_UPLOAD_INPUT_ID = 'image-upload'
 
 type KetcherButtonVisibilityConfig = ButtonsConfig & {
   images?: { hidden?: boolean }
+  miew?: { hidden?: boolean }
 }
 
-const DISABLED_IMAGE_UPLOAD_BUTTONS: KetcherButtonVisibilityConfig = {
+const DISABLED_EDITOR_BUTTONS: KetcherButtonVisibilityConfig = {
   images: { hidden: true },
   recognize: { hidden: true },
+  miew: { hidden: true },
+  'reaction-automap': { hidden: true },
+  cip: { hidden: true },
 }
 
 interface KetcherEditorProps {
@@ -76,7 +80,7 @@ export function KetcherEditor({ onError, onInit }: Readonly<KetcherEditorProps>)
       <Editor
         staticResourcesUrl="/"
         structServiceProvider={structServiceProvider}
-        buttons={DISABLED_IMAGE_UPLOAD_BUTTONS}
+        buttons={DISABLED_EDITOR_BUTTONS}
         disableMacromoleculesEditor
         errorHandler={onError}
         onInit={onInit}
