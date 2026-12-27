@@ -6,36 +6,91 @@ import { sentryVitePlugin } from '@sentry/vite-plugin'
 import react from '@vitejs/plugin-react'
 import { defineConfig, type Plugin, type PluginOption } from 'vite'
 
-const chunkGroups: Record<string, string[]> = {
-  'vendor-react': ['react', 'react-dom', 'scheduler', 'react-router', 'react-router-dom'],
-  'vendor-tanstack': ['@tanstack/react-query', '@tanstack/react-virtual'],
-  'vendor-ui': ['@tanstack/react-table', 'lucide-react', 'clsx', 'tailwind-merge', 'class-variance-authority'],
-  'vendor-form': ['react-hook-form', '@hookform/resolvers', 'valibot'],
-  'vendor-utils': ['axios', 'dayjs', 'zustand'],
-  'vendor-pinyin': ['pinyin-pro'],
-  'vendor-sentry': ['@sentry/react'],
-  'vendor-rdkit': ['@rdkit/rdkit'],
-  'vendor-ketcher': ['ketcher-react', 'ketcher-core'],
-  'vendor-radix': [
-    '@radix-ui/react-dialog',
-    '@radix-ui/react-dropdown-menu',
-    '@radix-ui/react-select',
-    '@radix-ui/react-tooltip',
-    '@radix-ui/react-popover',
-    '@radix-ui/react-slot',
-  ],
-}
-
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-const codeSplittingGroups = Object.entries(chunkGroups).map(([name, packages]) => ({
-  name,
-  priority: name === 'vendor-react' ? 20 : 10,
-  includeDependenciesRecursively: false,
-  test: new RegExp(
+const buildPackageGroupTest = (packages: string[]) =>
+  new RegExp(
     `[\\\\/]node_modules[\\\\/](?:${packages.map(escapeRegExp).join('|')})[\\\\/](?!.*node_modules[\\\\/])`,
-  ),
-}))
+  )
+
+const buildScopeGroupTest = (scopes: string[]) =>
+  new RegExp(
+    `[\\\\/]node_modules[\\\\/](?:${scopes.map(escapeRegExp).join('|')})[\\\\/][^\\\\/]+[\\\\/](?!.*node_modules[\\\\/])`,
+  )
+
+const codeSplittingGroups = [
+  {
+    name: 'vendor-react',
+    priority: 20,
+    includeDependenciesRecursively: false,
+    test: buildPackageGroupTest(['react', 'react-dom', 'scheduler', 'react-router', 'react-router-dom']),
+  },
+  {
+    name: 'vendor-query',
+    priority: 15,
+    includeDependenciesRecursively: false,
+    test: buildPackageGroupTest(['@tanstack/react-query', '@tanstack/query-core']),
+  },
+  {
+    name: 'vendor-table',
+    priority: 15,
+    includeDependenciesRecursively: false,
+    test: buildPackageGroupTest([
+      '@tanstack/react-table',
+      '@tanstack/table-core',
+      '@tanstack/react-virtual',
+      '@tanstack/virtual-core',
+    ]),
+  },
+  {
+    name: 'vendor-ui',
+    priority: 10,
+    includeDependenciesRecursively: false,
+    test: buildPackageGroupTest(['lucide-react', 'clsx', 'tailwind-merge', 'class-variance-authority']),
+  },
+  {
+    name: 'vendor-form',
+    priority: 10,
+    includeDependenciesRecursively: false,
+    test: buildPackageGroupTest(['react-hook-form', '@hookform/resolvers', 'valibot']),
+  },
+  {
+    name: 'vendor-utils',
+    priority: 10,
+    includeDependenciesRecursively: false,
+    test: buildPackageGroupTest(['axios', 'dayjs', 'zustand']),
+  },
+  {
+    name: 'vendor-radix',
+    priority: 10,
+    includeDependenciesRecursively: false,
+    test: buildScopeGroupTest(['@radix-ui', '@floating-ui']),
+  },
+  {
+    name: 'vendor-pinyin',
+    priority: 10,
+    includeDependenciesRecursively: false,
+    test: buildPackageGroupTest(['pinyin-pro']),
+  },
+  {
+    name: 'vendor-sentry',
+    priority: 10,
+    includeDependenciesRecursively: false,
+    test: buildScopeGroupTest(['@sentry']),
+  },
+  {
+    name: 'vendor-rdkit',
+    priority: 10,
+    includeDependenciesRecursively: false,
+    test: buildPackageGroupTest(['@rdkit/rdkit']),
+  },
+  {
+    name: 'vendor-ketcher',
+    priority: 10,
+    includeDependenciesRecursively: false,
+    test: buildPackageGroupTest(['ketcher-react', 'ketcher-core']),
+  },
+]
 
 const gzipAsync = promisify(gzip)
 const brotliCompressAsync = promisify(brotliCompress)
