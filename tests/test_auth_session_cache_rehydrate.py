@@ -1,4 +1,4 @@
-"""DB-authoritative session checks and Redis revocation markers."""
+"""DB-authoritative session checks without hot-path Redis lookups."""
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
@@ -29,7 +29,7 @@ def request():
 
 @pytest.mark.parametrize('condition,allowed', [
     ('active', True), ('missing', False), ('expired', False), ('disabled', False),
-    ('wrong_ip', False), ('revoked', False),
+    ('wrong_ip', False),
 ])
 def test_http_and_sse_validate_the_same_database_truth(condition, allowed, monkeypatch):
     user, session = records()
@@ -42,7 +42,7 @@ def test_http_and_sse_validate_the_same_database_truth(condition, allowed, monke
     monkeypatch.setattr(auth.settings, 'session_strict_ip', True)
     db = MagicMock()
     db.exec.return_value.first.return_value = None if condition == 'missing' else (user, session)
-    with patch('app.core.auth.is_session_revoked', return_value=condition == 'revoked'), \
+    with patch('app.core.redis.get_redis') as get_redis, \
          patch('app.core.auth.decode_token', return_value={'type': 'access', 'sub': '1', 'username_version': 1}), \
          patch('app.core.auth.Session') as factory:
         if allowed:
@@ -52,7 +52,10 @@ def test_http_and_sse_validate_the_same_database_truth(condition, allowed, monke
                 auth.resolve_current_session(request(), None, db)
         factory.return_value.__enter__.return_value = db
         assert auth.is_token_session_active('hash', client_ip='127.0.0.1') is allowed
-    assert db.exec.call_count == (0 if condition == 'revoked' else 2)
+    assert db.exec.call_count == 2
+    get_redis.assert_not_called()
+    if condition == 'disabled':
+        db.delete.assert_not_called()
 
 
 @pytest.mark.parametrize('found', [True, False])
@@ -71,7 +74,7 @@ def test_legacy_session_payload_is_never_read_or_written(found):
                 auth.resolve_current_session(request(), None, db)
             assert error.value.status_code == 401
     db.exec.assert_called_once()
-    client.exists.assert_called_once()
+    client.exists.assert_not_called()
     client.mget.assert_not_called()
     client.get.assert_not_called()
     client.setex.assert_not_called()
@@ -87,8 +90,9 @@ def test_http_retains_identity_and_token_version_checks(condition, code):
         user.username_version = 2
     db = MagicMock()
     db.exec.return_value.first.return_value = (user, session)
-    with patch('app.core.auth.is_session_revoked', return_value=False), \
-         patch('app.core.auth.decode_token', return_value={'type': 'access', 'sub': '1', 'username_version': 1}):
-        with pytest.raises(HTTPException) as error:
-            auth.resolve_current_session(request(), None, db)
+    with (
+        patch('app.core.auth.decode_token', return_value={'type': 'access', 'sub': '1', 'username_version': 1}),
+        pytest.raises(HTTPException) as error,
+    ):
+        auth.resolve_current_session(request(), None, db)
     assert error.value.headers['X-Auth-Error-Code'] == code

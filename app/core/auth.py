@@ -1,29 +1,122 @@
 # JWT 鉴权与 session 校验入口。
 import hashlib
 import logging
+import threading
+import time
+from collections import OrderedDict
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Annotated
 
 import bcrypt
 import jwt
+from cryptography.hazmat.primitives import serialization
 from fastapi import BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer
 from jwt import PyJWTError
 from sqlmodel import Session, select
 
-from app.core.config import settings
+from app.core.config import _get_cached_pem_if_fresh, settings
 from app.core.constants import ACTIVITY_DEBOUNCE_SECONDS, BEARER_PREFIX_LEN
-from app.core.redis import is_session_revoked
 from app.core.request_utils import get_client_ip
 from app.core.time_utils import get_utc_now
 from app.database import engine, get_db
 from app.models.user import User, UserRole
 from app.models.user_session import UserSession
+from app.services.sse_manager import sse_manager
 
 logger = logging.getLogger(__name__)
 
 # HTTP Bearer 鉴权方案
 security = HTTPBearer()
+
+_KEY_OBJECT_CACHE_MAX = 8
+_TOKEN_CACHE_MAX = 2048
+_key_cache_lock = threading.Lock()
+_private_key_obj_cache: dict[str, object] = {}
+_public_key_obj_cache: dict[str, tuple[object, str]] = {}
+_secret_fp_cache: dict[str, str] = {}
+_token_cache_lock = threading.Lock()
+_decoded_token_cache: OrderedDict[tuple[str, str, str], dict] = OrderedDict()
+
+
+def _pem_fingerprint(pem: str) -> str:
+    return hashlib.sha256(pem.encode("utf-8")).hexdigest()
+
+
+def _get_loaded_private_key(pem: str):
+    with _key_cache_lock:
+        cached = _private_key_obj_cache.get(pem)
+        if cached is not None:
+            return cached
+        loaded = serialization.load_pem_private_key(pem.encode("utf-8"), password=None)
+        if len(_private_key_obj_cache) >= _KEY_OBJECT_CACHE_MAX:
+            _private_key_obj_cache.clear()
+        _private_key_obj_cache[pem] = loaded
+        return loaded
+
+
+def _get_loaded_public_key_and_fp(pem: str) -> tuple[object, str]:
+    cached = _public_key_obj_cache.get(pem)
+    if cached is not None:
+        return cached
+    with _key_cache_lock:
+        cached = _public_key_obj_cache.get(pem)
+        if cached is not None:
+            return cached
+        loaded = serialization.load_pem_public_key(pem.encode("utf-8"))
+        fp = _pem_fingerprint(pem)
+        if len(_public_key_obj_cache) >= _KEY_OBJECT_CACHE_MAX:
+            _public_key_obj_cache.clear()
+        entry = (loaded, fp)
+        _public_key_obj_cache[pem] = entry
+        return entry
+
+
+def _current_verify_key_and_fingerprint():
+    if settings.algorithm == "RS256":
+        return _get_loaded_public_key_and_fp(settings.get_public_key())
+    secret = settings.secret_key
+    fp = _secret_fp_cache.get(secret)
+    if fp is None:
+        with _key_cache_lock:
+            fp = _secret_fp_cache.get(secret)
+            if fp is None:
+                if len(_secret_fp_cache) >= _KEY_OBJECT_CACHE_MAX:
+                    _secret_fp_cache.clear()
+                fp = _pem_fingerprint(secret)
+                _secret_fp_cache[secret] = fp
+    return secret, fp
+
+
+def _get_cached_token_payload(cache_key: tuple[str, str, str], now_ts: float) -> dict | None:
+    with _token_cache_lock:
+        payload = _decoded_token_cache.get(cache_key)
+        if payload is None:
+            return None
+        exp = payload.get("exp")
+        if exp is None or float(exp) <= now_ts:
+            _decoded_token_cache.pop(cache_key, None)
+            return None
+        _decoded_token_cache.move_to_end(cache_key)
+        return payload
+
+
+def decode_token_cached_fast(token: str) -> dict | None:
+    """Return cached decoded payload purely from memory (zero disk I/O)."""
+    if settings.algorithm == "RS256":
+        pem = _get_cached_pem_if_fresh(Path(settings.public_key_path))
+        if pem is None:
+            return None
+        cached = _public_key_obj_cache.get(pem)
+        if cached is None:
+            return None
+        fingerprint = cached[1]
+    else:
+        fingerprint = _secret_fp_cache.get(settings.secret_key)
+        if fingerprint is None:
+            return None
+    return _get_cached_token_payload((token, settings.algorithm, fingerprint), time.time())
 
 
 AUTH_ERROR_CODE_HEADER = "X-Auth-Error-Code"
@@ -96,6 +189,19 @@ def _update_user_activity_task(token_hash: str, client_ip: str) -> None:
         logger.exception("Session activity refresh failed")
 
 
+def _resolve_sse_revoke_reason(code: str) -> str:
+    if code == AuthErrorCode.SESSION_EXPIRED:
+        return "session_revalidation_failed"
+    return "session_revoked"
+
+
+def _notify_session_revoked_sse(token_hash: str, *, reason: str) -> None:
+    try:
+        sse_manager.notify_session_revoked(token_hash=token_hash, reason=reason)
+    except Exception:
+        logger.exception("Failed to notify SSE of revoked session reason=%s", reason)
+
+
 def _update_user_activity(token_hash: str, client_ip: str) -> None:
     # 活跃度刷新放到后台，避免每个受保护请求都同步写数据库。
     now_utc = get_utc_now()
@@ -107,8 +213,10 @@ def _update_user_activity(token_hash: str, client_ip: str) -> None:
             return
 
         if session.expires_at <= now_utc:
+            expired_token_hash = session.token_hash
             db.delete(session)
             db.commit()
+            _notify_session_revoked_sse(expired_token_hash, reason="session_revalidation_failed")
             return
 
         if not _should_update_activity(session=session, client_ip=client_ip, now_utc=now_utc):
@@ -116,8 +224,10 @@ def _update_user_activity(token_hash: str, client_ip: str) -> None:
 
         user = db.get(User, session.user_id)
         if not user:
+            orphan_token_hash = session.token_hash
             db.delete(session)
             db.commit()
+            _notify_session_revoked_sse(orphan_token_hash, reason="session_revoked")
             return
 
         session.last_active_at = now_utc
@@ -152,7 +262,15 @@ def _resolve_access_identity(request: Request) -> tuple[str, dict, int]:
             include_www_authenticate=True,
         )
 
-    payload = decode_token(token)
+    cached_state = getattr(request.state, "_decoded_access_token", None)
+    if cached_state is not None and cached_state[0] == token:
+        payload = cached_state[1]
+        exp = payload.get("exp")
+        if exp is None or float(exp) <= time.time():
+            payload = decode_token(token)
+    else:
+        payload = decode_token(token)
+        request.state._decoded_access_token = (token, payload)
     if payload.get("type") != "access":
         raise _auth_exception(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -231,8 +349,10 @@ def _delete_session_and_raise(
     detail: str,
     code: str,
 ) -> None:
+    token_hash = session.token_hash
     db.delete(session)
     db.commit()
+    _notify_session_revoked_sse(token_hash, reason=_resolve_sse_revoke_reason(code))
     raise _auth_exception(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail=detail,
@@ -327,7 +447,7 @@ def create_access_token(
     if settings.algorithm == "RS256":
         token = jwt.encode(
             payload,
-            settings.get_private_key(),
+            _get_loaded_private_key(settings.get_private_key()),
             algorithm=settings.algorithm
         )
     else:
@@ -343,20 +463,25 @@ def create_access_token(
 
 def decode_token(token: str) -> dict:
     try:
-        # 生产环境必须使用 RS256；开发环境可用 HS256 兜底。
-        if settings.algorithm == "RS256":
-            payload = jwt.decode(
-                token,
-                settings.get_public_key(),
-                algorithms=[settings.algorithm]
-            )
-        else:
-            # 开发环境下的 HS256 兜底
-            payload = jwt.decode(
-                token,
-                settings.secret_key,
-                algorithms=[settings.algorithm]
-            )
+        key, fingerprint = _current_verify_key_and_fingerprint()
+        cache_key = (token, settings.algorithm, fingerprint)
+        now_ts = time.time()
+        cached = _get_cached_token_payload(cache_key, now_ts)
+        if cached is not None:
+            return cached
+
+        payload = jwt.decode(
+            token,
+            key,
+            algorithms=[settings.algorithm]
+        )
+        exp = payload.get("exp")
+        if exp is not None and float(exp) > now_ts:
+            with _token_cache_lock:
+                _decoded_token_cache[cache_key] = payload
+                _decoded_token_cache.move_to_end(cache_key)
+                while len(_decoded_token_cache) > _TOKEN_CACHE_MAX:
+                    _decoded_token_cache.popitem(last=False)
         return payload
     except PyJWTError as exc:
         raise _auth_exception(
@@ -371,6 +496,8 @@ def resolve_current_session(
     request: Request,
     background_tasks: BackgroundTasks | None,
     db: Session,
+    *,
+    update_activity: bool = True,
 ) -> tuple[User, UserSession]:
     # 所有受保护接口统一走这里，保证 token、user、session 的错误语义一致。
     token, payload, user_id = _resolve_access_identity(request)
@@ -379,11 +506,8 @@ def resolve_current_session(
     token_hash = _compute_token_hash(token)
     now_utc = get_utc_now()
     client_ip = get_client_ip(request)
-    if is_session_revoked(token_hash):
-        _raise_session_revoked()
 
-
-    # HTTP 鉴权始终以数据库中的用户和会话为准。
+    # HTTP 鉴权直接以数据库中的用户和会话为唯一真值，避免热路径冗余 Redis 往返。
     user, session = _load_current_session_from_db(
         db,
         token_hash=token_hash,
@@ -393,14 +517,14 @@ def resolve_current_session(
     )
     _validate_token_username_version(payload, user)
 
-
-    _schedule_activity_refresh(
-        background_tasks=background_tasks,
-        token_hash=token_hash,
-        client_ip=client_ip,
-        session=session,
-        now_utc=now_utc,
-    )
+    if update_activity:
+        _schedule_activity_refresh(
+            background_tasks=background_tasks,
+            token_hash=token_hash,
+            client_ip=client_ip,
+            session=session,
+            now_utc=now_utc,
+        )
 
     return user, session
 
@@ -414,12 +538,9 @@ def get_current_session(
 
 
 def is_token_session_active(token_hash: str, *, client_ip: str | None = None) -> bool:
-    # SSE 周期复检只关心 session 是否仍可用，不需要完整 user 对象。
+    # SSE 周期复检直接以数据库真值为准，与 HTTP 鉴权语义一致。
     now_utc = get_utc_now()
-    if is_session_revoked(token_hash):
-        return False
 
-    # SSE 周期复检使用相同的数据库真值。
     with Session(engine) as db:
         loaded = _load_user_and_session_by_token_hash(db, token_hash)
         if loaded is None:
@@ -438,10 +559,8 @@ def is_token_session_active(token_hash: str, *, client_ip: str | None = None) ->
             return False
 
         if not user.is_active:
-            db.delete(session)
-            db.commit()
+            # 与 HTTP _ensure_active_user 保持一致：禁用账号保留会话行，避免写锁和 403/401 语义漂移。
             return False
-
 
     return True
 

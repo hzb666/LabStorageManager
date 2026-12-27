@@ -12,10 +12,8 @@ from app.core.constants import (
     ANONYMOUS_DEVICE_PREFIX,
     ANONYMOUS_DEVICE_TOKEN_HEX_LENGTH,
     LOGIN_WINDOW_SECONDS,
-    SECONDS_PER_HOUR,
     UNKNOWN_DEVICE,
 )
-from app.core.redis import mark_revoked_sessions
 from app.core.time_utils import get_utc_now
 from app.models.user_session import UserSession
 from app.services.sse_manager import sse_manager
@@ -200,11 +198,7 @@ def finalize_revoked_sessions(token_hashes: list[str], *, reason: str) -> None:
     if not token_hashes:
         return
 
-    # 数据库已提交；撤销标记快速拦截旧 token，并通知现有 SSE 连接断开。
-    mark_revoked_sessions(
-        token_hashes,
-        ttl_seconds=max(1, settings.session_expire_hours * SECONDS_PER_HOUR),
-    )
+    # 数据库已提交且为唯一真值，此处仅通知现有 SSE 连接断开。
     for token_hash in token_hashes:
         sse_manager.notify_session_revoked(token_hash=token_hash, reason=reason)
 

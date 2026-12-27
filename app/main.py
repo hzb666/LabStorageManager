@@ -43,6 +43,7 @@ from app.core.api_errors import API_ERROR_CODE_HEADER
 from app.core.auth import (
     AUTH_ERROR_CODE_HEADER,
     decode_token,
+    decode_token_cached_fast,
     extract_access_token,
     resolve_current_session,
 )
@@ -152,15 +153,7 @@ CLI_ALLOWED_ROUTE_PATTERNS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _resolve_cli_user_id(request: Request) -> int | None:
-    # CLI token 可能通过 header 或 cookie 传入；这里必须和真正鉴权读取的 token 来源保持一致。
-    token = extract_access_token(request)
-    if not token:
-        return None
-    try:
-        payload = decode_token(token)
-    except HTTPException:
-        return None
+def _resolve_cli_user_id_from_payload(payload: dict) -> int | None:
     if payload.get("client") != CLI_CLIENT_NAME:
         return None
     try:
@@ -169,13 +162,32 @@ def _resolve_cli_user_id(request: Request) -> int | None:
         return None
 
 
+def _resolve_cli_user_id(request: Request, token: str | None = None) -> int | None:
+    # CLI token 可能通过 header 或 cookie 传入；这里必须和真正鉴权读取的 token 来源保持一致。
+    resolved_token = token if token is not None else extract_access_token(request)
+    if not resolved_token:
+        return None
+    try:
+        payload = decode_token(resolved_token)
+    except HTTPException:
+        return None
+    request.state._decoded_access_token = (resolved_token, payload)
+    return _resolve_cli_user_id_from_payload(payload)
+
+
+_COMPILED_CLI_ALLOWED_ROUTES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (allowed_method, re.compile(pattern))
+    for allowed_method, pattern in CLI_ALLOWED_ROUTE_PATTERNS
+)
+
+
 def _matches_cli_allowed_route(request: Request) -> bool:
     method = request.method.upper()
     path = request.url.path
-    for allowed_method, pattern in CLI_ALLOWED_ROUTE_PATTERNS:
+    for allowed_method, compiled_pattern in _COMPILED_CLI_ALLOWED_ROUTES:
         if method != allowed_method:
             continue
-        if re.match(pattern, path):
+        if compiled_pattern.match(path):
             return True
     return False
 
@@ -240,29 +252,33 @@ def _resolve_request_log_path(request: Request) -> str:
         return route_path
     return _sanitize_path_for_log(request.url.path)
 
+_DOCS_CSP_HEADER = (
+    f"default-src {CSP_BASE_DIRECTIVES['default-src']}; "
+    f"base-uri {CSP_BASE_DIRECTIVES['base-uri']}; "
+    f"object-src {CSP_BASE_DIRECTIVES['object-src']}; "
+    f"frame-ancestors {CSP_BASE_DIRECTIVES['frame-ancestors']}; "
+    f"img-src {CSP_BASE_DIRECTIVES['img-src']}; "
+    f"style-src {CSP_STYLE_SRC_WITH_INLINE}; "
+    f"script-src {CSP_SCRIPT_SRC_DOCS}"
+)
+_DEFAULT_CSP_HEADER = (
+    f"default-src {CSP_BASE_DIRECTIVES['default-src']}; "
+    f"base-uri {CSP_BASE_DIRECTIVES['base-uri']}; "
+    f"object-src {CSP_BASE_DIRECTIVES['object-src']}; "
+    f"frame-ancestors {CSP_BASE_DIRECTIVES['frame-ancestors']}; "
+    f"img-src {CSP_BASE_DIRECTIVES['img-src']}; "
+    f"style-src {CSP_STYLE_SRC_WITH_INLINE}; "
+    f"script-src {CSP_SCRIPT_SRC_STRICT}"
+)
+_DOCS_PATHS = frozenset(DOCS_PATH_PREFIXES)
+
+
 def _build_content_security_policy(path: str | None) -> str:
     """Build a route-aware CSP so API responses stay strict without breaking docs UI."""
     normalized_path = path or ""
-    if normalized_path in set(DOCS_PATH_PREFIXES) or normalized_path.startswith("/docs/"):
-        return (
-            f"default-src {CSP_BASE_DIRECTIVES['default-src']}; "
-            f"base-uri {CSP_BASE_DIRECTIVES['base-uri']}; "
-            f"object-src {CSP_BASE_DIRECTIVES['object-src']}; "
-            f"frame-ancestors {CSP_BASE_DIRECTIVES['frame-ancestors']}; "
-            f"img-src {CSP_BASE_DIRECTIVES['img-src']}; "
-            f"style-src {CSP_STYLE_SRC_WITH_INLINE}; "
-            f"script-src {CSP_SCRIPT_SRC_DOCS}"
-        )
-
-    return (
-        f"default-src {CSP_BASE_DIRECTIVES['default-src']}; "
-        f"base-uri {CSP_BASE_DIRECTIVES['base-uri']}; "
-        f"object-src {CSP_BASE_DIRECTIVES['object-src']}; "
-        f"frame-ancestors {CSP_BASE_DIRECTIVES['frame-ancestors']}; "
-        f"img-src {CSP_BASE_DIRECTIVES['img-src']}; "
-        f"style-src {CSP_STYLE_SRC_WITH_INLINE}; "
-        f"script-src {CSP_SCRIPT_SRC_STRICT}"
-    )
+    if normalized_path in _DOCS_PATHS or normalized_path.startswith("/docs/"):
+        return _DOCS_CSP_HEADER
+    return _DEFAULT_CSP_HEADER
 
 
 def _apply_security_headers(response, path: str | None = None) -> None:
@@ -343,7 +359,12 @@ def _should_bypass_unauth_redirect(path: str) -> bool:
 
 def _is_authenticated_request(request: Request) -> bool:
     with Session(engine) as db:
-        resolve_current_session(request=request, background_tasks=None, db=db)
+        resolve_current_session(
+            request=request,
+            background_tasks=None,
+            db=db,
+            update_activity=False,
+        )
     return True
 
 
@@ -587,9 +608,15 @@ async def cli_guard_middleware(
 ) -> Response:
     """Apply CLI-specific rate limits and block sensitive operations for CLI tokens."""
     # Anonymous requests (including health checks) need no worker for token decoding.
-    if not extract_access_token(request):
+    token = extract_access_token(request)
+    if not token:
         return await call_next(request)
-    cli_user_id = await run_in_threadpool(_resolve_cli_user_id, request)
+    cached_payload = decode_token_cached_fast(token)
+    if cached_payload is not None:
+        request.state._decoded_access_token = (token, cached_payload)
+        cli_user_id = _resolve_cli_user_id_from_payload(cached_payload)
+    else:
+        cli_user_id = await run_in_threadpool(_resolve_cli_user_id, request, token)
     if cli_user_id is None:
         return await call_next(request)
 

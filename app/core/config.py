@@ -2,6 +2,8 @@
 import json
 import logging
 import secrets
+import threading
+import time
 from datetime import datetime
 from datetime import time as datetime_time
 from functools import lru_cache
@@ -19,6 +21,48 @@ from app.core.constants import (
 )
 
 logger = logging.getLogger(__name__)
+_PEM_STAT_INTERVAL_SECONDS = 5.0
+_PEM_CACHE_MAX_ITEMS = 8
+_pem_cache_lock = threading.Lock()
+_pem_file_cache: dict[str, tuple[float, int, int, str]] = {}
+
+
+def _get_cached_pem_if_fresh(key_path: Path) -> str | None:
+    raw_key = str(key_path)
+    now_mono = time.monotonic()
+    with _pem_cache_lock:
+        cached = _pem_file_cache.get(raw_key)
+        if cached is not None and now_mono - cached[0] < _PEM_STAT_INTERVAL_SECONDS:
+            return cached[3]
+    return None
+
+
+def _read_cached_pem(key_path: Path) -> str | None:
+    raw_key = str(key_path)
+    now_mono = time.monotonic()
+    with _pem_cache_lock:
+        cached = _pem_file_cache.get(raw_key)
+        if cached is not None and now_mono - cached[0] < _PEM_STAT_INTERVAL_SECONDS:
+            return cached[3]
+    try:
+        file_stat = key_path.stat()
+    except FileNotFoundError:
+        with _pem_cache_lock:
+            _pem_file_cache.pop(raw_key, None)
+        return None
+    mtime_ns = file_stat.st_mtime_ns
+    size = file_stat.st_size
+    with _pem_cache_lock:
+        cached = _pem_file_cache.get(raw_key)
+        if cached is not None and cached[1] == mtime_ns and cached[2] == size:
+            _pem_file_cache[raw_key] = (now_mono, mtime_ns, size, cached[3])
+            return cached[3]
+    content = key_path.read_text(encoding="utf-8")
+    with _pem_cache_lock:
+        if len(_pem_file_cache) >= _PEM_CACHE_MAX_ITEMS and raw_key not in _pem_file_cache:
+            _pem_file_cache.clear()
+        _pem_file_cache[raw_key] = (now_mono, mtime_ns, size, content)
+    return content
 
 ARCHIVE_WEEKDAY_ALIASES = {
     "mon": 0,
@@ -534,8 +578,9 @@ class Settings(BaseSettings):
     def get_private_key(self) -> str:
         """Load or generate RSA private key"""
         key_path = Path(self.private_key_path)
-        if key_path.exists():
-            return key_path.read_text(encoding="utf-8")
+        cached_pem = _read_cached_pem(key_path)
+        if cached_pem is not None:
+            return cached_pem
 
         # 仅在显式开发环境生成临时密钥
         if self._is_explicit_development():
@@ -558,8 +603,9 @@ class Settings(BaseSettings):
     def get_public_key(self) -> str:
         """Load or generate RSA public key"""
         key_path = Path(self.public_key_path)
-        if key_path.exists():
-            return key_path.read_text(encoding="utf-8")
+        cached_pem = _read_cached_pem(key_path)
+        if cached_pem is not None:
+            return cached_pem
 
         # 仅在显式开发环境里由私钥派生公钥
         if self._is_explicit_development():
@@ -599,9 +645,12 @@ class Settings(BaseSettings):
         key_dir = Path(self.private_key_path).parent
         key_dir.mkdir(parents=True, exist_ok=True)
 
-        # 写入密钥
+        # 写入密钥并使 PEM 缓存立即失效
         Path(self.private_key_path).write_bytes(private_pem)
         Path(self.public_key_path).write_bytes(public_pem)
+        with _pem_cache_lock:
+            _pem_file_cache.pop(str(Path(self.private_key_path)), None)
+            _pem_file_cache.pop(str(Path(self.public_key_path)), None)
 
         logger.info(f"Generated RSA key pair at {key_dir}")
 

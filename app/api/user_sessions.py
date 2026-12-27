@@ -190,7 +190,7 @@ def delete_session(
 def delete_all_sessions(
     request: Request,
     db: Annotated[Session, Depends(get_db)],
-    current: Annotated[tuple[User, UserSession], Depends(get_current_session)]
+    current: NonPublicCurrentSession,
 ):
     current_user, current_session = current
 

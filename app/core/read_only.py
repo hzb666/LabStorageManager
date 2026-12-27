@@ -1,8 +1,10 @@
 import re
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
+from app.core.auth import decode_token, decode_token_cached_fast, extract_access_token
 from app.core.config import settings
 
 CLI_MAINTENANCE_CODE = "CLI_DISABLED_DURING_MAINTENANCE"
@@ -25,7 +27,29 @@ _SYSTEM_PATHS = {
 def is_cli_request(request: Request) -> bool:
     client_marker = request.headers.get("X-LSM-Client", "").strip().casefold()
     user_agent = request.headers.get("User-Agent", "").strip().casefold()
-    return client_marker == "cli" or user_agent.startswith("labstoragemanager cli")
+    if client_marker == "cli" or user_agent.startswith("labstoragemanager cli"):
+        return True
+    token = extract_access_token(request)
+    if not token:
+        return False
+    cached_payload = decode_token_cached_fast(token)
+    if cached_payload is not None:
+        return cached_payload.get("client") == "cli"
+    return False
+
+
+async def _is_cli_maintenance_request(request: Request) -> bool:
+    if is_cli_request(request):
+        return True
+    token = extract_access_token(request)
+    if not token:
+        return False
+    try:
+        payload = await run_in_threadpool(decode_token, token)
+    except HTTPException:
+        return False
+    request.state._decoded_access_token = (token, payload)
+    return payload.get("client") == "cli"
 
 
 def cli_maintenance_response() -> JSONResponse:
@@ -49,7 +73,7 @@ async def inventory_read_only_middleware(request: Request, call_next):
     if (
         settings.maintenance_mode in {"on", "full"}
         and request.url.path.startswith("/api/")
-        and is_cli_request(request)
+        and await _is_cli_maintenance_request(request)
     ):
         return cli_maintenance_response()
 

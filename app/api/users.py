@@ -528,7 +528,6 @@ def _build_cli_login_forbidden_response(
     db: DBSession,
     http_request: Request,
     user: User,
-    expired_token_hashes: list[str],
 ) -> None:
     log_user_operation(
         db,
@@ -553,7 +552,6 @@ def _build_cli_login_forbidden_response(
         outcome="failure",
         detail="cli_role_forbidden",
     )
-    _finalize_expired_login_cleanup(expired_token_hashes)
     # 对外仍返回统一认证失败，避免把“密码正确但角色不允许”暴露成在线探测信号。
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -571,14 +569,6 @@ def _login_user(
     cli_user_only: bool = False,
 ) -> LoginSuccessResult:
     # Web 和 CLI 复用同一条登录事务，避免会话、审计和缓存副作用在两条入口上漂移。
-    expired_token_hashes: list[str] = []
-    try:
-        expired_token_hashes = cleanup_expired_sessions(db, commit=False)
-    except Exception:
-        # 会话清理是维护任务，不应阻断登录主流程
-        db.rollback()
-        logger.exception("Session cleanup failed before login, continue with auth flow")
-
     client_ip = get_client_ip(http_request)
     user_agent = http_request.headers.get("User-Agent", "Unknown")
     if token_client == CLI_CLIENT_NAME:
@@ -612,7 +602,6 @@ def _login_user(
             context=_build_audit_context(http_request),
             detail=f"username={login_request.username}",
         )
-        _finalize_expired_login_cleanup(expired_token_hashes)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
@@ -643,7 +632,6 @@ def _login_user(
             outcome="failure",
             detail="account_disabled",
         )
-        _finalize_expired_login_cleanup(expired_token_hashes)
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="User account is disabled",
@@ -655,8 +643,16 @@ def _login_user(
             db=db,
             http_request=http_request,
             user=user,
-            expired_token_hashes=expired_token_hashes,
         )
+
+    # 认证通过后再清理过期会话，避免失败登录或爆破请求提前抢占 SQLite 写锁。
+    expired_token_hashes: list[str] = []
+    try:
+        expired_token_hashes = cleanup_expired_sessions(db, commit=False)
+    except Exception:
+        # 会话清理是维护任务，不应阻断登录主流程
+        db.rollback()
+        logger.exception("Session cleanup failed after login auth, continue with session creation")
 
     within_device_limit = _check_device_limit(db, user.id, login_request.device_id)
     evicted_token_hashes: list[str] = []
