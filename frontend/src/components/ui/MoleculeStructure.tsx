@@ -734,6 +734,7 @@ function MoleculePreview(props: {
   referenceProps: HTMLAttributes<HTMLDivElement>
   tooltipSideOffset?: number
   animateInline?: boolean
+  enlarged?: boolean
 }) {
   const {
     width,
@@ -747,6 +748,7 @@ function MoleculePreview(props: {
     referenceProps,
     tooltipSideOffset,
     animateInline,
+    enlarged,
   } = props
   const imageScale = Math.min(
     1,
@@ -773,13 +775,13 @@ function MoleculePreview(props: {
           {...referenceProps}
           onClick={handleClick}
           className={`relative flex items-center justify-center p-2 rounded-md overflow-hidden bg-white ${filterClass} ${canZoom ? 'cursor-zoom-in' : 'cursor-pointer'}`}
-          style={{ width, height, transition: animateInline ? 'width 200ms, height 200ms' : undefined }}
+          style={{ width, height, transition: animateInline ? INLINE_IMAGE_TRANSITION : undefined }}
         >
           {animateInline ? (
             <img
               src={svgDataUri}
               alt="分子结构"
-              className="block shrink-0 object-contain"
+              className={`block shrink-0 object-contain${enlarged ? ' molecule-inline-zoom-in' : ''}`}
               style={{
                 width: naturalSize.w * imageScale,
                 height: naturalSize.h * imageScale,
@@ -977,6 +979,7 @@ function DesktopMoleculeStructure({
         referenceProps={zoom.getReferenceProps()}
         tooltipSideOffset={tooltipSideOffset}
         animateInline={inlineZoom}
+        enlarged={zoom.isOpen}
       />
       <MoleculeZoomPortal
         shouldRender={!inlineZoom && zoom.isMounted && svgState.canZoom}

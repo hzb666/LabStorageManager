@@ -1,5 +1,5 @@
 /** DataTable 表体组件。 */
-import React, { memo, useCallback, useEffect, useRef, useState } from 'react'
+import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { flexRender } from '@tanstack/react-table'
 import type { Row, Cell } from '@tanstack/react-table'
 import type { Virtualizer } from '@tanstack/react-virtual'
@@ -8,6 +8,14 @@ import { cn } from '@/lib/utils'
 
 const EXPANDED_ROW_TRANSITION_MS = 150
 const EXPANDED_ROW_UNMOUNT_FALLBACK_MS = EXPANDED_ROW_TRANSITION_MS + 50
+
+function snapExpandedRow(el: HTMLDivElement, gridTemplateRows: string, opacity: string) {
+  el.style.transition = 'none'
+  el.style.gridTemplateRows = gridTemplateRows
+  el.style.opacity = opacity
+  el.getBoundingClientRect()
+  el.style.transition = ''
+}
 
 function AnimatedExpandedRow<TData>({
   isExpanded,
@@ -24,35 +32,50 @@ function AnimatedExpandedRow<TData>({
     rowId: string
     original: TData
     renderExpandedRow: (row: TData) => React.ReactNode
-  } | null>(
-    isExpanded ? { rowId, original, renderExpandedRow } : null
-  )
-  const [visible, setVisible] = useState(isExpanded)
-  const hasSnapshot = snapshot !== null
+  } | null>(() => (isExpanded ? { rowId, original, renderExpandedRow } : null))
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const prevExpandedRef = useRef(isExpanded)
+  const isCollapsingRef = useRef(false)
 
   useEffect(() => {
-    if (isExpanded) {
-      let innerFrame = 0
-      const outerFrame = window.requestAnimationFrame(() => {
-        setSnapshot({ rowId, original, renderExpandedRow })
-        innerFrame = window.requestAnimationFrame(() => setVisible(true))
-      })
-      return () => {
-        window.cancelAnimationFrame(outerFrame)
-        window.cancelAnimationFrame(innerFrame)
-      }
-    }
-    if (!hasSnapshot && !visible) return undefined
-    let timer = 0
+    if (!isExpanded) return undefined
     const frame = window.requestAnimationFrame(() => {
-      setVisible(false)
-      timer = window.setTimeout(() => setSnapshot(null), EXPANDED_ROW_UNMOUNT_FALLBACK_MS)
+      setSnapshot({ rowId, original, renderExpandedRow })
     })
-    return () => {
-      window.cancelAnimationFrame(frame)
-      if (timer) window.clearTimeout(timer)
+    return () => window.cancelAnimationFrame(frame)
+  }, [isExpanded, rowId, original, renderExpandedRow])
+
+  useLayoutEffect(() => {
+    const el = containerRef.current
+    const wasExpanded = prevExpandedRef.current
+    prevExpandedRef.current = isExpanded
+    if (!el) {
+      isCollapsingRef.current = false
+      return undefined
     }
-  }, [isExpanded, rowId, original, renderExpandedRow, hasSnapshot, visible])
+    if (isExpanded) {
+      if (wasExpanded) {
+        snapExpandedRow(el, '1fr', '1')
+        isCollapsingRef.current = false
+        return undefined
+      }
+      if (!isCollapsingRef.current) {
+        snapExpandedRow(el, '0fr', '0')
+      }
+      isCollapsingRef.current = false
+      el.style.gridTemplateRows = '1fr'
+      el.style.opacity = '1'
+      return undefined
+    }
+    isCollapsingRef.current = true
+    el.style.gridTemplateRows = '0fr'
+    el.style.opacity = '0'
+    const timer = window.setTimeout(() => {
+      isCollapsingRef.current = false
+      setSnapshot(null)
+    }, EXPANDED_ROW_UNMOUNT_FALLBACK_MS)
+    return () => window.clearTimeout(timer)
+  }, [isExpanded, rowId])
 
   const isStaleRecycledSnapshot = !isExpanded && snapshot !== null && snapshot.rowId !== rowId
   let activeSnapshot = isStaleRecycledSnapshot ? null : snapshot
@@ -63,13 +86,15 @@ function AnimatedExpandedRow<TData>({
 
   return (
     <div
-      className="grid bg-muted/30 border-b dark:bg-input/30 border-border transition-[grid-template-rows,opacity] duration-150 ease-out"
-      style={{
-        gridTemplateRows: visible ? '1fr' : '0fr',
-        opacity: visible ? 1 : 0,
-      }}
+      ref={containerRef}
+      className="grid bg-muted/30 border-b dark:bg-input/30 border-border transition-[grid-template-rows,opacity] duration-150 ease-[cubic-bezier(0,0,0.2,1)]"
       onTransitionEnd={(event) => {
-        if (event.target === event.currentTarget && !isExpanded) {
+        if (
+          event.target === event.currentTarget &&
+          event.propertyName === 'grid-template-rows' &&
+          !isExpanded
+        ) {
+          isCollapsingRef.current = false
           setSnapshot(null)
         }
       }}
