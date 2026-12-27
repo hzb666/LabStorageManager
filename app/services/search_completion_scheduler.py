@@ -11,6 +11,7 @@ from app.database import engine
 from app.search_completion_db import (
     TARGET_ENDPOINTS,
     init_search_completion_db,
+    is_entity_completion_index_stale,
     mark_entity_completion_index_stale,
 )
 from app.services.search_completion_entity_index import rebuild_completion_entity_index_if_stale
@@ -79,6 +80,8 @@ class CompletionScheduler:
             try:
                 if invalidated:
                     mark_entity_completion_index_stale(endpoint)
+                elif not is_entity_completion_index_stale(endpoint):
+                    continue
                 with Session(engine) as db:
                     rebuild_completion_entity_index_if_stale(db, endpoint)
                 self._failures.pop(endpoint, None)

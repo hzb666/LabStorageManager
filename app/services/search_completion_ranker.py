@@ -73,22 +73,22 @@ def _completion_suffix(completion: str, raw_prefix: str, normalized_prefix: str)
     return ""
 
 
-def _recency_score(last_used_at: str) -> float:
+def _recency_score(last_used_at: str, now_utc: datetime | None = None) -> float:
     try:
         ts = last_used_at.replace("Z", "+00:00") if "Z" in last_used_at else last_used_at
         dt = datetime.fromisoformat(ts)
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=UTC)
-        delta = datetime.now(UTC) - dt
+        delta = (now_utc or datetime.now(UTC)) - dt
         days = max(delta.total_seconds() / 86400.0, 0.0)
         return math.exp(-RECENCY_DECAY_LAMBDA * days)
     except (ValueError, TypeError):
         return 0.5
 
 
-def _memory_score(row: QueryMemoryRow) -> float:
+def _memory_score(row: QueryMemoryRow, now_utc: datetime | None = None) -> float:
     frequency_component = math.log1p(row.frequency)
-    recency_component = _recency_score(row.last_used_at)
+    recency_component = _recency_score(row.last_used_at, now_utc)
     total_feedback = row.accept_count + row.reject_count
     accept_weight = (row.accept_count + 1) / (total_feedback + 2)
     return frequency_component * recency_component * accept_weight
@@ -116,13 +116,14 @@ def _collect_memory_candidates(
         limit=30,
         connection=connection,
     )
-    scored: list[tuple[str, float, str]] = []
-    max_score = max((_memory_score(r) for r in rows), default=0.0)
-    for row in rows:
-        raw_score = _memory_score(row)
-        normalized = _normalize_score(raw_score, max_score)
-        scored.append((row.query, normalized, "personal_memory" if user_id else "global_memory"))
-    return scored
+    now_utc = datetime.now(UTC)
+    scored_rows = [(row.query, _memory_score(row, now_utc)) for row in rows]
+    max_score = max((score for _, score in scored_rows), default=0.0)
+    source = "personal_memory" if user_id else "global_memory"
+    return [
+        (query, _normalize_score(raw_score, max_score), source)
+        for query, raw_score in scored_rows
+    ]
 
 
 def _entity_fields_for_endpoint(endpoint: str, field: str) -> tuple[str, ...]:

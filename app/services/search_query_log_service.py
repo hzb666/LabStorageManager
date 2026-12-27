@@ -15,9 +15,10 @@ from typing import Any
 from app.core.config import settings
 from app.search_completion_db import (
     TARGET_ENDPOINTS,
+    completion_read_connection,
     get_user_preferences,
     prune_query_memory_if_due,
-    upsert_query_memory,
+    upsert_query_memory_batch,
 )
 from app.search_query_log_db import insert_search_log_rows
 from app.services.search_matchers import split_exact_cas_search_terms
@@ -26,9 +27,11 @@ logger = logging.getLogger(__name__)
 
 QUIET_WINDOW_SECONDS = 1.2
 RECENT_COMMIT_SUPPRESSION_SECONDS = 3.0
-WORKER_POLL_INTERVAL_SECONDS = 0.2
 READY_BATCH_SIZE_THRESHOLD = 10
 READY_BATCH_MAX_WAIT_SECONDS = 5.0
+_MAX_PENDING_SLOTS = 4096
+_MAX_RECENT_COMMITTED_SLOTS = 4096
+_MAX_READY_QUEUE_SIZE = 2048
 
 _NORMALIZED_SPACE_RE = re.compile(r"\s+")
 
@@ -73,6 +76,7 @@ _pending_by_slot: dict[str, PendingSearchLog] = {}
 _recent_committed_by_slot: dict[str, RecentCommittedSearchLog] = {}
 _ready_queue: list[ReadySearchLog] = []
 _state_lock = threading.Lock()
+_state_cond = threading.Condition(_state_lock)
 _stop_event = threading.Event()
 _worker_thread: threading.Thread | None = None
 
@@ -257,11 +261,15 @@ def buffer_search_log(
         ):
             return
 
+        if slot_key not in _pending_by_slot and len(_pending_by_slot) >= _MAX_PENDING_SLOTS:
+            oldest_slot = next(iter(_pending_by_slot))
+            _pending_by_slot.pop(oldest_slot, None)
         _pending_by_slot[slot_key] = PendingSearchLog(
             semantic_fingerprint=semantic_fingerprint,
             payload=payload,
             ready_at_monotonic=now_monotonic + QUIET_WINDOW_SECONDS,
         )
+        _state_cond.notify()
 
 
 def _latest_ready_fingerprint_for_slot(slot_key: str) -> str | None:
@@ -289,6 +297,8 @@ def _promote_ready_candidates(*, flush_all: bool) -> None:
             latest_ready_fingerprint = _latest_ready_fingerprint_for_slot(slot_key)
             if latest_ready_fingerprint == pending.semantic_fingerprint:
                 continue
+            if len(_ready_queue) >= _MAX_READY_QUEUE_SIZE:
+                del _ready_queue[: len(_ready_queue) - _MAX_READY_QUEUE_SIZE + 1]
             _ready_queue.append(
                 ReadySearchLog(
                     slot_key=slot_key,
@@ -355,101 +365,76 @@ def _parse_search_field(filters_json: str) -> str | None:
 
 
 
-def _upsert_query_memory_for_scope(
-    *,
-    user_id: int | None,
+def _collect_memory_entries_for_payload(
     payload: SearchLogPayload,
-    search_field: str | None,
-    query: str,
+    prefs_cache: dict[int, bool],
+    read_conn,
+    entries: list[tuple[int | None, str, str | None, str, str]],
 ) -> None:
-    upsert_query_memory(
-        user_id=user_id,
-        endpoint=payload.endpoint,
-        search_field=search_field,
-        query=query,
-        normalized_query=query,
-    )
+    if payload.query and "&&" in payload.query:
+        search_field = _parse_search_field(payload.filters_json)
+        if payload.endpoint in {"/inventory/", "/reagent-orders/"} and search_field in {
+            None,
+            "cas_number",
+        }:
+            terms = [term for term in split_exact_cas_search_terms(payload.query) if len(term) >= 2]
+            if not terms:
+                return
+            personalized = prefs_cache.get(payload.user_id)
+            if personalized is None:
+                personalized = get_user_preferences(
+                    payload.user_id, connection=read_conn
+                ).personalization_enabled
+                prefs_cache[payload.user_id] = personalized
+            for term in terms:
+                if personalized:
+                    entries.append((payload.user_id, payload.endpoint, search_field, term, term))
+                entries.append((None, payload.endpoint, search_field, term, term))
+            return
 
-
-def _record_split_and_query_memory(payload: SearchLogPayload) -> bool:
-    if not payload.query or "&&" not in payload.query:
-        return False
-
+    query = payload.query.strip() if payload.query else ""
+    if len(query) < 2 or " " in query:
+        return
     search_field = _parse_search_field(payload.filters_json)
-    if payload.endpoint not in {"/inventory/", "/reagent-orders/"}:
-        return False
-    if search_field not in {None, "cas_number"}:
-        return False
-
-    terms = split_exact_cas_search_terms(payload.query)
-    terms = [term for term in terms if len(term) >= 2]
-
-    if not terms:
-        return True
-
-    prefs = get_user_preferences(payload.user_id)
-
-    for term in terms:
-        if prefs.personalization_enabled:
-            _upsert_query_memory_for_scope(
-                user_id=payload.user_id,
-                payload=payload,
-                search_field=search_field,
-                query=term,
-            )
-        _upsert_query_memory_for_scope(
-            user_id=None,
-            payload=payload,
-            search_field=search_field,
-            query=term,
-        )
-
-    return True
+    personalized = prefs_cache.get(payload.user_id)
+    if personalized is None:
+        personalized = get_user_preferences(
+            payload.user_id, connection=read_conn
+        ).personalization_enabled
+        prefs_cache[payload.user_id] = personalized
+    if personalized:
+        entries.append((payload.user_id, payload.endpoint, search_field, query, query))
+    entries.append((None, payload.endpoint, search_field, query, query))
 
 
 def _record_search_memory_from_batch(batch: list[ReadySearchLog]) -> None:
     seen: set[str] = set()
+    candidates: list[SearchLogPayload] = []
     for ready in batch:
         payload = ready.payload
         if payload.skip_prediction or payload.endpoint not in TARGET_ENDPOINTS:
             continue
         if not payload.normalized_query or len(payload.normalized_query) < 2:
             continue
-
         dedupe_key = f"{payload.user_id}:{payload.endpoint}:{payload.normalized_query}"
         if dedupe_key in seen:
             continue
         seen.add(dedupe_key)
+        candidates.append(payload)
 
-        try:
-            if _record_split_and_query_memory(payload):
-                continue
+    if not candidates:
+        return
 
-            query = payload.query.strip() if payload.query else ""
-            if len(query) < 2:
-                continue
-            if " " in query:
-                continue
-
-            search_field = _parse_search_field(payload.filters_json)
-            prefs = get_user_preferences(payload.user_id)
-
-            if prefs.personalization_enabled:
-                _upsert_query_memory_for_scope(
-                    user_id=payload.user_id,
-                    payload=payload,
-                    search_field=search_field,
-                    query=query,
-                )
-
-            _upsert_query_memory_for_scope(
-                user_id=None,
-                payload=payload,
-                search_field=search_field,
-                query=query,
-            )
-        except Exception:  # noqa: BLE001
-            logger.debug("Search memory recording failed for query=%s", payload.normalized_query)
+    entries: list[tuple[int | None, str, str | None, str, str]] = []
+    prefs_cache: dict[int, bool] = {}
+    try:
+        with completion_read_connection() as read_conn:
+            for payload in candidates:
+                _collect_memory_entries_for_payload(payload, prefs_cache, read_conn, entries)
+        if entries:
+            upsert_query_memory_batch(entries)
+    except Exception:  # noqa: BLE001
+        logger.debug("Search memory batch recording failed count=%s", len(candidates))
 
 
 def _prune_query_memory_best_effort() -> None:
@@ -490,14 +475,45 @@ def _write_ready_batch(batch: list[ReadySearchLog]) -> None:
     committed_at_monotonic = time.monotonic()
     with _state_lock:
         for ready in batch:
+            if (
+                ready.slot_key not in _recent_committed_by_slot
+                and len(_recent_committed_by_slot) >= _MAX_RECENT_COMMITTED_SLOTS
+            ):
+                oldest_slot = next(iter(_recent_committed_by_slot))
+                _recent_committed_by_slot.pop(oldest_slot, None)
             _recent_committed_by_slot[ready.slot_key] = RecentCommittedSearchLog(
                 semantic_fingerprint=ready.semantic_fingerprint,
                 committed_at_monotonic=committed_at_monotonic,
             )
 
 
+def _next_worker_wait_timeout() -> float | None:
+    now_monotonic = time.monotonic()
+    next_deadline: float | None = None
+    for pending in _pending_by_slot.values():
+        if next_deadline is None or pending.ready_at_monotonic < next_deadline:
+            next_deadline = pending.ready_at_monotonic
+    if _ready_queue:
+        if len(_ready_queue) >= READY_BATCH_SIZE_THRESHOLD:
+            return 0.0
+        batch_deadline = _ready_queue[0].enqueued_at_monotonic + READY_BATCH_MAX_WAIT_SECONDS
+        if next_deadline is None or batch_deadline < next_deadline:
+            next_deadline = batch_deadline
+    if next_deadline is None:
+        return None
+    return max(0.0, next_deadline - now_monotonic)
+
+
 def _worker_main() -> None:
-    while not _stop_event.wait(WORKER_POLL_INTERVAL_SECONDS):
+    while True:
+        with _state_cond:
+            if _stop_event.is_set():
+                break
+            timeout = _next_worker_wait_timeout()
+            if timeout is None or timeout > 0.0:
+                _state_cond.wait(timeout=timeout)
+            if _stop_event.is_set():
+                break
         _promote_ready_candidates(flush_all=False)
         _write_ready_batch(_collect_batch(flush_all=False))
     _promote_ready_candidates(flush_all=True)
@@ -506,7 +522,7 @@ def _worker_main() -> None:
 
 def start_search_query_log_worker() -> None:
     global _worker_thread
-    with _state_lock:
+    with _state_cond:
         if _worker_thread is not None and _worker_thread.is_alive():
             return
         _stop_event.clear()
@@ -520,10 +536,11 @@ def start_search_query_log_worker() -> None:
 
 def stop_search_query_log_worker() -> None:
     global _worker_thread
-    with _state_lock:
+    with _state_cond:
         worker = _worker_thread
         if worker is None:
             return
         _worker_thread = None
         _stop_event.set()
+        _state_cond.notify_all()
     worker.join(timeout=3.0)

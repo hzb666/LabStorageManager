@@ -39,6 +39,10 @@ def _collect_target_columns(
     return deduped
 
 
+def _restrict_fts_columns(columns: Sequence[str], phrase: str) -> str:
+    return "{" + " ".join(columns) + "} : " + phrase
+
+
 def build_order_match_query(
     *,
     search_value: str,
@@ -51,7 +55,7 @@ def build_order_match_query(
         raise OrderFTSError("No order FTS target columns configured")
 
     phrase = _quote_fts_phrase(search_value)
-    return " OR ".join(f"{column}:{phrase}" for column in target_columns)
+    return _restrict_fts_columns(target_columns, phrase)
 
 
 def build_order_fts_id_clause(

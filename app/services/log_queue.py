@@ -5,7 +5,7 @@ import logging
 import threading
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
-from queue import Queue
+from queue import Full, Queue
 
 from app.core.constants import LOG_FILE_MAX_BYTES
 
@@ -14,13 +14,25 @@ REQUEST_LOG_FILE = REQUEST_LOG_DIR / "request.log"
 REQUEST_LOGGER_NAME = "request_logger"
 _LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 _DEFAULT_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+_LOG_QUEUE_MAX_SIZE = 10_000
 _BOOTSTRAP_LOGGER = logging.getLogger(__name__)
 
 _queue_lock = threading.Lock()
 _log_queue: Queue | None = None
 _queue_listener: QueueListener | None = None
+_cached_request_logger: logging.Logger | None = None
 _file_handlers: dict[str, logging.Handler] = {}
 _configured_logger_names: set[str] = set()
+
+
+class _NonBlockingQueueHandler(QueueHandler):
+    """Drop log records when the bounded queue is full instead of blocking or OOMing."""
+
+    def enqueue(self, record: logging.LogRecord) -> None:
+        try:
+            self.queue.put_nowait(record)
+        except Full:
+            pass
 
 
 class _ExactLoggerFilter(logging.Filter):
@@ -35,7 +47,7 @@ class _ExactLoggerFilter(logging.Filter):
 def _get_queue() -> Queue:
     global _log_queue
     if _log_queue is None:
-        _log_queue = Queue()
+        _log_queue = Queue(maxsize=_LOG_QUEUE_MAX_SIZE)
     return _log_queue
 
 
@@ -65,7 +77,7 @@ def _attach_queue_handler(logger: logging.Logger) -> None:
     for handler in logger.handlers:
         if isinstance(handler, QueueHandler) and getattr(handler, "queue", None) is queue_obj:
             return
-    logger.addHandler(QueueHandler(queue_obj))
+    logger.addHandler(_NonBlockingQueueHandler(queue_obj))
 
 
 def _restart_listener() -> QueueListener:
@@ -112,14 +124,20 @@ def get_async_file_logger(
 
 
 def get_request_logger() -> logging.Logger:
+    global _cached_request_logger
+    cached = _cached_request_logger
+    if cached is not None and _queue_listener is not None:
+        return cached
     try:
-        return get_async_file_logger(
+        logger = get_async_file_logger(
             logger_name=REQUEST_LOGGER_NAME,
             file_path=REQUEST_LOG_FILE,
             level=logging.INFO,
             datefmt=None,
             backup_count=5,
         )
+        _cached_request_logger = logger
+        return logger
     except OSError:
         logger = logging.getLogger(REQUEST_LOGGER_NAME)
         logger.handlers = [handler for handler in logger.handlers if not isinstance(handler, QueueHandler)]
@@ -144,8 +162,9 @@ def initialize_async_file_logging() -> QueueListener | None:
 
 
 def shutdown_async_file_logging() -> None:
-    global _queue_listener, _log_queue
+    global _queue_listener, _log_queue, _cached_request_logger
     with _queue_lock:
+        _cached_request_logger = None
         if _queue_listener is not None:
             _queue_listener.stop()
             _queue_listener = None

@@ -54,7 +54,7 @@ def build_chemical_name_map_match_query(
         raise ChemicalNameMapFTSError("No chemical name map FTS target columns configured")
 
     phrase = _quote_fts_phrase(search_value)
-    return " OR ".join(f"{column}:{phrase}" for column in target_columns)
+    return "{" + " ".join(target_columns) + "} : " + phrase
 
 
 def build_chemical_name_map_fts_rowid_subquery(

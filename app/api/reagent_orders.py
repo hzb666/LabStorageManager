@@ -22,7 +22,7 @@ from app.core.constants import (
 )
 from app.core.db_execution import serialized_db_endpoint
 from app.core.request_utils import get_request_is_cli, get_sse_client_id
-from app.core.time_utils import get_utc_now
+from app.core.time_utils import get_utc_now, utc_iso_str
 from app.database import DBSession
 from app.models import BaseResponse
 from app.models.chemical_name_map import ChemicalNameMap
@@ -700,6 +700,11 @@ def list_reagent_orders(
         )
         order_column = REAGENT_ORDER_SORT_FIELD_MAP.get(sort_by, ReagentOrder.created_at)
 
+    # 单 WAL 快照保证 COUNT、分页与关联读取看到同一提交视图。
+    connection = db.connection()
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN")
+
     total = db.exec(select(func.count()).select_from(base.subquery())).one()
 
     order_direction = sort_order.lower() if sort_order else "desc"
@@ -723,25 +728,53 @@ def list_reagent_orders(
         else (ReagentOrder.created_at.desc(), ReagentOrder.id.desc())
     )
 
-    if limit > 0:
+    if limit > 0 and skip < total:
         orders = db.exec(base.order_by(*order_expr, *stable_order).offset(skip).limit(limit)).all()
     else:
         orders = []
 
     # 补充申请人姓名。
-    applicant_ids = {o.applicant_id for o in orders if o.applicant_id}
-    users_map = batch_get_user_names(db, applicant_ids)
-    status_times = get_reagent_order_status_times(db, orders)
+    if orders:
+        applicant_ids = {o.applicant_id for o in orders if o.applicant_id}
+        users_map = batch_get_user_names(db, applicant_ids)
+        status_times = get_reagent_order_status_times(db, orders)
+        data_rows = []
+        for o in orders:
+            status_val = o.status
+            reason_val = o.order_reason
+            row = {
+                "id": o.id,
+                "cas_number": o.cas_number,
+                "name": o.name,
+                "english_name": o.english_name,
+                "alias": o.alias,
+                "category": o.category,
+                "brand": o.brand,
+                "purity": o.purity,
+                "initial_quantity": o.initial_quantity,
+                "unit": o.unit,
+                "quantity": o.quantity,
+                "price": o.price,
+                "order_reason": reason_val.value if hasattr(reason_val, "value") else reason_val,
+                "is_hazardous": bool(o.is_hazardous),
+                "notes": o.notes,
+                "applicant_id": o.applicant_id,
+                "status": status_val.value if hasattr(status_val, "value") else status_val,
+                "created_at": utc_iso_str(o.created_at),
+                "updated_at": utc_iso_str(o.updated_at),
+                "approved_at": None,
+                "rejected_at": None,
+                "arrived_at": None,
+                "stocked_at": None,
+            }
+            row.update(get_order_status_time_fields(status_times, o))
+            row["applicant_name"] = users_map.get(o.applicant_id, "")
+            data_rows.append(add_inventory_specification(row))
+    else:
+        data_rows = []
 
     result = {
-        "data": [
-            add_inventory_specification({
-                **ReagentOrderResponse.model_validate(o).model_dump(mode="json"),
-                **get_order_status_time_fields(status_times, o),
-                "applicant_name": users_map.get(o.applicant_id, ""),
-            })
-            for o in orders
-        ],
+        "data": data_rows,
         "total": total,
         "skip": skip,
         "limit": limit,

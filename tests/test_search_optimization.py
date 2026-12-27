@@ -40,6 +40,7 @@ class SearchAcceptance(test_transfer_contracts.WireTests):
         self.enterContext(patch.object(search_completion_db, "LEGACY_DB_PATH", root / "legacy.db"))
         self.enterContext(patch.object(search_completions, "_inline_retry_at", 0.0))
         search_completion_db.init_search_completion_db()
+        self.addCleanup(search_completion_db.close_completion_read_connections)
         self.enterContext(patch.object(inventory_extended_routes, "_clear_inventory_cache", clear_inventory_cache))
         # The inventory router captures its cache at registration; scope its contents, not its identity.
         inventory.SEARCH_CACHE.clear()

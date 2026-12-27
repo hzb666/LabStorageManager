@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
+import weakref
 from collections.abc import Iterator
 from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -50,6 +52,174 @@ TARGET_ENDPOINTS = (
 )
 
 _write_timeout: ContextVar[float] = ContextVar("completion_write_timeout", default=3.0)
+_read_conn_local = threading.local()
+_read_conn_epoch = 0
+_read_conn_epoch_lock = threading.Lock()
+_read_conn_pool_entries: dict[int, tuple[tuple[str, int, int, int, int], sqlite3.Connection, threading.Lock]] = {}
+_read_conn_thread_finalizers: dict[int, weakref.finalize] = {}
+
+
+def _detach_thread_finalizer(tid: int) -> None:
+    existing = _read_conn_thread_finalizers.pop(tid, None)
+    if existing is not None:
+        existing.detach()
+
+
+def _cleanup_thread_read_connection(tid: int, connection: sqlite3.Connection) -> None:
+    conn_lock: threading.Lock | None = None
+    with _read_conn_epoch_lock:
+        entry = _read_conn_pool_entries.get(tid)
+        if entry is not None and entry[1] is connection:
+            _read_conn_pool_entries.pop(tid, None)
+            _read_conn_thread_finalizers.pop(tid, None)
+            conn_lock = entry[2]
+    if conn_lock is not None and conn_lock.acquire(blocking=False):
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
+        finally:
+            conn_lock.release()
+
+
+def close_completion_read_connections() -> None:
+    """Bump read-connection epoch and close all idle pooled read handles."""
+    global _read_conn_epoch
+    with _read_conn_epoch_lock:
+        _read_conn_epoch += 1
+        entries = list(_read_conn_pool_entries.items())
+        _read_conn_pool_entries.clear()
+        finalizers = list(_read_conn_thread_finalizers.values())
+        _read_conn_thread_finalizers.clear()
+    for finalizer in finalizers:
+        finalizer.detach()
+    for _tid, (_ident, conn, lock) in entries:
+        if lock.acquire(blocking=False):
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+            finally:
+                lock.release()
+    _read_conn_local.entry = None
+
+
+def _current_read_db_identity() -> tuple[str, int, int, int, int]:
+    resolved = str(COMPLETION_DB_PATH.resolve())
+    try:
+        st = COMPLETION_DB_PATH.stat()
+    except OSError as exc:
+        raise sqlite3.OperationalError(f"unable to open database file: {COMPLETION_DB_PATH}") from exc
+    return (resolved, st.st_dev, st.st_ino, st.st_ctime_ns, _read_conn_epoch)
+
+
+def _open_read_sqlite_connection() -> sqlite3.Connection:
+    connection = sqlite3.connect(
+        f"{COMPLETION_DB_PATH.as_uri()}?mode=ro",
+        uri=True,
+        timeout=0.1,
+        check_same_thread=False,
+    )
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA query_only=ON")
+    connection.execute("PRAGMA cache_size=-16384")
+    connection.execute("PRAGMA temp_store=MEMORY")
+    connection.execute("PRAGMA mmap_size=67108864")
+    return connection
+
+
+def _prefix_upper_bound(prefix: str) -> str | None:
+    if not prefix:
+        return None
+    last_code = ord(prefix[-1])
+    if last_code >= 0x10FFFF or 0xD7FF <= last_code <= 0xDFFF:
+        return None
+    return prefix[:-1] + chr(last_code + 1)
+
+
+def _prefix_clause(column: str, db_prefix: str) -> tuple[str, tuple[str, ...]]:
+    upper_bound = _prefix_upper_bound(db_prefix)
+    if upper_bound is not None and "%" not in db_prefix and "_" not in db_prefix:
+        return f"{column} >= ? AND {column} < ?", (db_prefix, upper_bound)
+    return f"{column} LIKE ? || '%'", (db_prefix,)
+
+
+def _discard_read_connection(tid: int, connection: sqlite3.Connection) -> None:
+    try:
+        connection.close()
+    except sqlite3.Error:
+        pass
+    with _read_conn_epoch_lock:
+        if _read_conn_pool_entries.get(tid, (None, None, None))[1] is connection:
+            _read_conn_pool_entries.pop(tid, None)
+            _detach_thread_finalizer(tid)
+    cached = getattr(_read_conn_local, "entry", None)
+    if cached is not None and cached[1] is connection:
+        _read_conn_local.entry = None
+
+
+def _acquire_read_entry(tid: int, identity: tuple[str, int, int, int, int]):
+    cached = getattr(_read_conn_local, "entry", None)
+    if cached is not None and cached[0] == identity:
+        return cached[1], cached[2]
+    if cached is not None:
+        _, old_conn, old_lock = cached
+        with old_lock:
+            _discard_read_connection(tid, old_conn)
+    conn_lock = threading.Lock()
+    connection = _open_read_sqlite_connection()
+    _read_conn_local.entry = (identity, connection, conn_lock)
+    with _read_conn_epoch_lock:
+        _detach_thread_finalizer(tid)
+        _read_conn_pool_entries[tid] = (identity, connection, conn_lock)
+        _read_conn_thread_finalizers[tid] = weakref.finalize(
+            threading.current_thread(),
+            _cleanup_thread_read_connection,
+            tid,
+            connection,
+        )
+    return connection, conn_lock
+
+
+@contextmanager
+def completion_read_connection() -> Iterator[sqlite3.Connection]:
+    tid = threading.get_ident()
+    identity = _current_read_db_identity()
+    connection, conn_lock = _acquire_read_entry(tid, identity)
+    conn_lock.acquire()
+    try:
+        connection.execute("BEGIN")
+    except sqlite3.Error:
+        _discard_read_connection(tid, connection)
+        conn_lock.release()
+        identity = _current_read_db_identity()
+        connection, conn_lock = _acquire_read_entry(tid, identity)
+        conn_lock.acquire()
+        connection.execute("BEGIN")
+
+    broken = False
+    try:
+        try:
+            yield connection
+        except sqlite3.Error:
+            broken = True
+            raise
+    finally:
+        try:
+            evicted = False
+            if not broken:
+                try:
+                    if connection.in_transaction:
+                        connection.execute("ROLLBACK")
+                except sqlite3.Error:
+                    broken = True
+                else:
+                    with _read_conn_epoch_lock:
+                        evicted = _read_conn_epoch != identity[4]
+            if broken or evicted:
+                _discard_read_connection(tid, connection)
+        finally:
+            conn_lock.release()
 
 
 @contextmanager
@@ -158,17 +328,6 @@ def _open_connection() -> Iterator[sqlite3.Connection]:
         connection.execute("PRAGMA synchronous=NORMAL")
         with connection:
             yield connection
-
-
-@contextmanager
-def completion_read_connection() -> Iterator[sqlite3.Connection]:
-    with closing(sqlite3.connect(
-        f"{COMPLETION_DB_PATH.as_uri()}?mode=ro", uri=True, timeout=0.1,
-    )) as connection:
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA query_only=ON")
-        connection.execute("BEGIN")
-        yield connection
 
 
 def _read_connection(connection: sqlite3.Connection | None):
@@ -368,6 +527,7 @@ def _upgrade_search_completion_db() -> None:
         _normalize_entity_index_stale_scope(connection)
         _ensure_entity_completion_index_version(connection)
         connection.commit()
+    close_completion_read_connections()
     logger.info("Search completion database initialized path=%s", COMPLETION_DB_PATH)
 
 
@@ -454,19 +614,23 @@ def upsert_user_preferences(user_id: int, personalization_enabled: bool) -> Sear
 # ---------- search_query_memory ----------
 
 
-def upsert_query_memory(
-    *,
-    user_id: int | None,
-    endpoint: str,
-    search_field: str | None,
-    query: str,
-    normalized_query: str,
+def upsert_query_memory_batch(
+    entries: list[tuple[int | None, str, str | None, str, str]],
 ) -> None:
-    db_user_id = _db_user_id(user_id)
-    db_search_field = _db_search_field(search_field)
-    db_normalized_query = _normalize_query_key(normalized_query)
+    if not entries:
+        return
+    rows = [
+        (
+            _db_user_id(user_id),
+            endpoint,
+            _db_search_field(search_field),
+            query,
+            _normalize_query_key(normalized_query),
+        )
+        for user_id, endpoint, search_field, query, normalized_query in entries
+    ]
     with _open_connection() as connection:
-        connection.execute(
+        connection.executemany(
             """
             INSERT INTO search_query_memory
                 (user_id, endpoint, search_field, query, normalized_query, frequency, last_used_at)
@@ -476,9 +640,20 @@ def upsert_query_memory(
                 last_used_at = CURRENT_TIMESTAMP,
                 query = excluded.query
             """,
-            (db_user_id, endpoint, db_search_field, query, db_normalized_query),
+            rows,
         )
         connection.commit()
+
+
+def upsert_query_memory(
+    *,
+    user_id: int | None,
+    endpoint: str,
+    search_field: str | None,
+    query: str,
+    normalized_query: str,
+) -> None:
+    upsert_query_memory_batch([(user_id, endpoint, search_field, query, normalized_query)])
 
 
 def _is_query_memory_prune_due(connection: sqlite3.Connection) -> bool:
@@ -638,18 +813,19 @@ def query_memory_by_prefix(
     db_user_id = _db_user_id(user_id)
     db_search_field = _db_search_field(search_field)
     db_prefix = _normalize_query_key(prefix)
+    prefix_sql, prefix_params = _prefix_clause("normalized_query", db_prefix)
     with _read_connection(connection) as db_connection:
         rows = db_connection.execute(
-            """
+            f"""
             SELECT id, user_id, endpoint, search_field, query, normalized_query,
                    frequency, last_used_at, accept_count, reject_count
             FROM search_query_memory
             WHERE user_id = ? AND endpoint = ? AND search_field = ?
-                AND normalized_query LIKE ? || '%'
+                AND {prefix_sql}
             ORDER BY frequency DESC, last_used_at DESC
             LIMIT ?
             """,
-            (db_user_id, endpoint, db_search_field, db_prefix, limit),
+            (db_user_id, endpoint, db_search_field, *prefix_params, limit),
         ).fetchall()
     return [
         QueryMemoryRow(
@@ -753,7 +929,9 @@ def query_entities_by_prefix(
 ) -> list[EntityCompletionRow]:
     if not fields:
         return []
+    db_prefix = _normalize_query_key(prefix)
     placeholders = ",".join("?" for _ in fields)
+    prefix_sql, prefix_params = _prefix_clause("normalized_value", db_prefix)
     with _read_connection(connection) as db_connection:
         rows = db_connection.execute(
             f"""
@@ -765,11 +943,11 @@ def query_entities_by_prefix(
                        ) AS candidate_rank
                 FROM entity_completion_index
                 WHERE endpoint = ? AND field IN ({placeholders})
-                    AND normalized_value LIKE ? || '%'
+                    AND {prefix_sql}
             ) WHERE candidate_rank <= ?
             ORDER BY field, candidate_rank
             """,
-            (endpoint, *fields, prefix, limit),
+            (endpoint, *fields, *prefix_params, limit),
         ).fetchall()
     return [
         EntityCompletionRow(

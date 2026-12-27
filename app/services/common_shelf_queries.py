@@ -9,6 +9,7 @@ from typing import Any, Protocol
 
 from fastapi import HTTPException, status
 from sqlalchemy import and_, delete, func, or_
+from sqlalchemy import false as sql_false
 from sqlmodel import Session, select
 
 from app.core.db_compat import exec_delete_returning_all, exec_delete_returning_first
@@ -97,7 +98,7 @@ class CommonShelfGroupListOptions:
     fuzzy: bool
     match_mode: TextMatchMode
     skip: int
-    limit: int
+    limit: int | None
     sort_by: str | None
     sort_order: str | None
 
@@ -436,6 +437,45 @@ def _apply_chemical_name_like_filter(
     return base.where(combine_or_clauses(clauses))
 
 
+def apply_chemical_name_map_search_filter(
+    base,
+    *,
+    search: str,
+    search_field: str | None,
+    fuzzy: bool,
+    match_mode: TextMatchMode = TextMatchMode.CONTAINS,
+):
+    raw_search = search.strip()
+    if not raw_search:
+        return base
+    search_value = normalize_search_term(raw_search) if fuzzy else raw_search
+    if not search_value:
+        return base.where(sql_false())
+
+    use_fts = (
+        match_mode == TextMatchMode.CONTAINS
+        and search_field != "cas_number"
+        and should_use_chemical_name_map_fts(search_value)
+    )
+    if use_fts:
+        try:
+            return apply_chemical_name_map_fts_filter(
+                base,
+                search_value=search_value,
+                search_field=search_field,
+                field_map=CHEMICAL_NAME_MAP_FTS_FIELD_MAP,
+            )
+        except ChemicalNameMapFTSError:
+            pass
+    return _apply_chemical_name_like_filter(
+        base,
+        search_value=search_value,
+        search_field=search_field,
+        fuzzy=fuzzy,
+        match_mode=match_mode,
+    )
+
+
 def search_name_map_cas_numbers(
     db: Session,
     *,
@@ -444,43 +484,18 @@ def search_name_map_cas_numbers(
     fuzzy: bool,
     match_mode: TextMatchMode = TextMatchMode.CONTAINS,
 ) -> set[str]:
-    search_value = normalize_search_term(search) if fuzzy else search.strip()
-    if not search_value:
+    if not (search or "").strip():
         return set()
 
-    base = select(ChemicalNameMap)
-    use_fts = (
-        match_mode == TextMatchMode.CONTAINS
-        and search_field != "cas_number"
-        and should_use_chemical_name_map_fts(search_value)
+    base = apply_chemical_name_map_search_filter(
+        select(ChemicalNameMap.cas_number),
+        search=search,
+        search_field=search_field,
+        fuzzy=fuzzy,
+        match_mode=match_mode,
     )
-    if use_fts:
-        try:
-            base = apply_chemical_name_map_fts_filter(
-                base,
-                search_value=search_value,
-                search_field=search_field,
-                field_map=CHEMICAL_NAME_MAP_FTS_FIELD_MAP,
-            )
-        except ChemicalNameMapFTSError:
-            base = _apply_chemical_name_like_filter(
-                base,
-                search_value=search_value,
-                search_field=search_field,
-                fuzzy=fuzzy,
-                match_mode=match_mode,
-            )
-    else:
-        base = _apply_chemical_name_like_filter(
-            base,
-            search_value=search_value,
-            search_field=search_field,
-            fuzzy=fuzzy,
-            match_mode=match_mode,
-        )
-
     rows = db.exec(base).all()
-    return {row.cas_number for row in rows if row.cas_number}
+    return {cas_number for cas_number in rows if cas_number}
 
 
 def _build_common_shelf_location_search_clause(
@@ -553,9 +568,12 @@ def _filter_common_shelf_group_query(
     if not search:
         return base
 
-    search_value = normalize_search_term(search) if fuzzy else search.strip()
-    if not search_value:
+    raw_search = search.strip()
+    if not raw_search:
         return base
+    search_value = normalize_search_term(raw_search) if fuzzy else raw_search
+    if not search_value:
+        return base.where(sql_false())
 
     if search_field == "cas_number":
         return base.where(
@@ -904,28 +922,79 @@ def list_grouped_common_shelf(
         match_mode=options.match_mode,
     )
     filtered_groups = filtered_base.subquery("filtered_common_shelf_group")
-    item_counts = _build_common_shelf_item_counts_subquery(filtered_groups)
-    grouped_subquery = _build_common_shelf_grouped_subquery(filtered_groups, item_counts)
 
-    total = int(db.exec(select(func.count()).select_from(grouped_subquery)).one() or 0)
-    if total == 0:
+    response_limit = 0 if options.limit is None else options.limit
+    total = int(db.exec(select(func.count()).select_from(filtered_groups)).one() or 0)
+    if (
+        total == 0
+        or options.skip >= total
+        or (options.limit is not None and options.limit <= 0)
+    ):
         return CommonShelfGroupListResponse(
             data=[],
             current=0,
-            total=0,
+            total=total,
             skip=options.skip,
-            limit=options.limit,
+            limit=response_limit,
         )
 
-    page_query = _build_common_shelf_group_page_query(
-        grouped_subquery,
-        sort_by=options.sort_by,
-        sort_order=options.sort_order,
-    )
-    if options.skip > 0:
-        page_query = page_query.offset(options.skip)
-    if options.limit > 0:
-        page_query = page_query.limit(options.limit)
+    # 非计数排序且有限分页时先对分组分页，再仅对当前页聚合瓶数和位置，避免整表 common_shelf GROUP BY。
+    if (
+        options.limit is not None
+        and options.limit > 0
+        and options.sort_by not in {"bottle_count", "location_count"}
+    ):
+        reverse = options.sort_order != "asc"
+        needs_name_map_for_sort = options.sort_by in {"name", "category"}
+        page_base = select(filtered_groups)
+        group_sort_map: dict[str, Any] = {
+            "cas_number": filtered_groups.c.cas_number,
+            "brand": func.coalesce(filtered_groups.c.brand, ""),
+            "specification": func.coalesce(filtered_groups.c.specification_text, ""),
+            "created_at": filtered_groups.c.created_at,
+            "updated_at": filtered_groups.c.updated_at,
+        }
+        if needs_name_map_for_sort:
+            page_base = page_base.join(
+                ChemicalNameMap,
+                ChemicalNameMap.cas_number == filtered_groups.c.cas_number,
+                isouter=True,
+            )
+            group_sort_map["name"] = func.coalesce(
+                ChemicalNameMap.name, filtered_groups.c.name_snapshot
+            )
+            group_sort_map["category"] = func.coalesce(ChemicalNameMap.category, "")
+        sort_expr = group_sort_map.get(options.sort_by or "", group_sort_map["updated_at"])
+        primary_order = sort_expr.desc() if reverse else sort_expr.asc()
+        page_groups_subq = (
+            page_base.order_by(
+                primary_order,
+                filtered_groups.c.updated_at.desc(),
+                filtered_groups.c.cas_number.asc(),
+            )
+            .offset(options.skip)
+            .limit(options.limit)
+            .subquery("page_common_shelf_group")
+        )
+        item_counts = _build_common_shelf_item_counts_subquery(page_groups_subq)
+        grouped_subquery = _build_common_shelf_grouped_subquery(page_groups_subq, item_counts)
+        page_query = _build_common_shelf_group_page_query(
+            grouped_subquery,
+            sort_by=options.sort_by,
+            sort_order=options.sort_order,
+        )
+    else:
+        item_counts = _build_common_shelf_item_counts_subquery(filtered_groups)
+        grouped_subquery = _build_common_shelf_grouped_subquery(filtered_groups, item_counts)
+        page_query = _build_common_shelf_group_page_query(
+            grouped_subquery,
+            sort_by=options.sort_by,
+            sort_order=options.sort_order,
+        )
+        if options.skip > 0:
+            page_query = page_query.offset(options.skip)
+        if options.limit is not None and options.limit > 0:
+            page_query = page_query.limit(options.limit)
 
     rows = db.exec(page_query).all()
     recent_locations_by_key = _load_recent_locations_by_key(db, rows)
@@ -934,7 +1003,7 @@ def list_grouped_common_shelf(
         recent_locations_by_key=recent_locations_by_key,
         total=total,
         skip=options.skip,
-        limit=options.limit,
+        limit=response_limit,
     )
 
 

@@ -12,6 +12,7 @@ from app.services.order_fts import (
     should_use_order_fts,
 )
 from app.services.search_matchers import (
+    TRIGRAM_FTS_MIN_LEN,
     TextMatchMode,
     build_cas_search_clause,
     build_date_search_clause,
@@ -19,6 +20,7 @@ from app.services.search_matchers import (
     collect_search_fields,
     combine_or_clauses,
     is_all_search_field,
+    sqlite_contains_literal_clause,
 )
 from app.services.sql_utils import normalize_search_term
 
@@ -188,10 +190,18 @@ def build_order_list_all_search_clause(
             config.sql_field_map,
             exclude_keys={*config.cas_search_keys, "created_at"},
         )
+        is_short_literal = (
+            not fuzzy
+            and match_mode == TextMatchMode.CONTAINS
+            and 0 < len(search_value) < TRIGRAM_FTS_MIN_LEN
+            and not any(ch in search_value for ch in "%_\0")
+        )
         if text_fields:
             all_clauses.append(
                 combine_or_clauses(
-                    build_text_search_clause(
+                    sqlite_contains_literal_clause(field, search_value)
+                    if is_short_literal
+                    else build_text_search_clause(
                         field,
                         search_value,
                         fuzzy=fuzzy,

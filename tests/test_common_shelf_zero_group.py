@@ -261,6 +261,58 @@ class CommonShelfZeroGroupTests(unittest.TestCase):
         deleted_grouped = self._list_groups()
         self.assertEqual(0, deleted_grouped.total)
 
+    def test_limit_zero_returns_summary_only_while_none_exports_all(self) -> None:
+        assert self.user.id is not None
+        create_manual_common_shelf_items(
+            self.session,
+            CommonShelfManualCreate(
+                cas_number="64-17-5",
+                name_snapshot="乙醇",
+                brand="BrandA",
+                purity="95%",
+                specification="500mL",
+                count=1,
+                storage_location="A-1",
+                notes=None,
+            ),
+            created_by_id=self.user.id,
+        )
+        self.session.commit()
+
+        summary = list_grouped_common_shelf(
+            self.session,
+            options=CommonShelfGroupListOptions(
+                search=None,
+                search_field=None,
+                fuzzy=False,
+                match_mode=TextMatchMode.CONTAINS,
+                skip=0,
+                limit=0,
+                sort_by=None,
+                sort_order=None,
+            ),
+        )
+        self.assertEqual(1, summary.total)
+        self.assertEqual([], summary.data)
+        self.assertEqual(0, summary.limit)
+
+        exported = list_grouped_common_shelf(
+            self.session,
+            options=CommonShelfGroupListOptions(
+                search=None,
+                search_field=None,
+                fuzzy=False,
+                match_mode=TextMatchMode.CONTAINS,
+                skip=0,
+                limit=None,
+                sort_by=None,
+                sort_order=None,
+            ),
+        )
+        self.assertEqual(1, exported.total)
+        self.assertEqual(1, len(exported.data))
+        self.assertEqual(0, exported.limit)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -639,6 +639,11 @@ def list_consumable_orders(
         )
         order_column = CONSUMABLE_ORDER_SORT_FIELD_MAP.get(sort_by, ConsumableOrder.created_at)
 
+    # 单 WAL 快照保证 COUNT、分页与关联读取看到同一提交视图。
+    connection = db.connection()
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN")
+
     total = db.exec(select(func.count()).select_from(base.subquery())).one()
 
     order_direction = sort_order.lower() if sort_order else "desc"
@@ -658,25 +663,46 @@ def list_consumable_orders(
         else (ConsumableOrder.created_at.desc(), ConsumableOrder.id.desc())
     )
 
-    if limit > 0:
+    if limit > 0 and skip < total:
         orders = db.exec(base.order_by(*order_expr, *stable_order).offset(skip).limit(limit)).all()
     else:
         orders = []
 
     # 补充申请人姓名。
-    applicant_ids = {o.applicant_id for o in orders if o.applicant_id}
-    users_map = batch_get_user_names(db, applicant_ids)
-    status_times = get_consumable_order_status_times(db, orders)
+    if orders:
+        applicant_ids = {o.applicant_id for o in orders if o.applicant_id}
+        users_map = batch_get_user_names(db, applicant_ids)
+        status_times = get_consumable_order_status_times(db, orders)
+        data_rows = []
+        for o in orders:
+            status_val = o.status
+            row = {
+                "id": o.id,
+                "name": o.name,
+                "english_name": o.english_name,
+                "product_number": o.product_number,
+                "specification": o.specification,
+                "unit": o.unit,
+                "quantity": o.quantity,
+                "price": o.price,
+                "communication": o.communication,
+                "notes": o.notes,
+                "applicant_id": o.applicant_id,
+                "status": status_val.value if hasattr(status_val, "value") else status_val,
+                "created_at": utc_iso_str(o.created_at),
+                "updated_at": utc_iso_str(o.updated_at),
+                "approved_at": None,
+                "rejected_at": None,
+                "completed_at": None,
+            }
+            row.update(get_order_status_time_fields(status_times, o))
+            row["applicant_name"] = users_map.get(o.applicant_id, "")
+            data_rows.append(row)
+    else:
+        data_rows = []
 
     result = {
-        "data": [
-            {
-                **ConsumableOrderResponse.model_validate(o).model_dump(mode="json"),
-                **get_order_status_time_fields(status_times, o),
-                "applicant_name": users_map.get(o.applicant_id, ""),
-            }
-            for o in orders
-        ],
+        "data": data_rows,
         "total": total,
         "skip": skip,
         "limit": limit,

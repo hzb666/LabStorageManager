@@ -25,7 +25,7 @@ from app.models.reagent_order import ReagentOrder, ReagentOrderStatus
 from app.models.user_operation_log import UserOperationAction
 from app.services.api_utils import normalize_optional_text
 from app.services.cas_utils import normalize_cas, validate_cas_format
-from app.services.common_shelf_queries import search_name_map_cas_numbers
+from app.services.common_shelf_queries import apply_chemical_name_map_search_filter
 from app.services.pinyin_utils import to_pinyin_parts
 from app.services.search_matchers import TextMatchMode
 from app.services.sql_utils import order_with_nulls_last
@@ -172,18 +172,22 @@ def list_chemical_name_map(
     query = select(ChemicalNameMap)
 
     if search and search.strip():
-        matched_cas_numbers = search_name_map_cas_numbers(
-            db,
+        query = apply_chemical_name_map_search_filter(
+            query,
             search=search,
             search_field=search_field,
             fuzzy=fuzzy,
             match_mode=match_mode,
         )
-        if not matched_cas_numbers:
-            return {"data": [], "total": 0, "skip": skip, "limit": limit}
-        query = query.where(ChemicalNameMap.cas_number.in_(matched_cas_numbers))
 
-    total = db.exec(select(func.count()).select_from(query.subquery())).one()
+    total = int(db.exec(select(func.count()).select_from(query.subquery())).one() or 0)
+    if total == 0 or not limit or skip >= total:
+        return {
+            "data": [],
+            "total": total,
+            "skip": skip,
+            "limit": limit,
+        }
     order_expr = _build_name_map_order_expr(sort_by, sort_order)
     rows = db.exec(
         query.order_by(*order_expr, ChemicalNameMap.id.desc())
@@ -192,7 +196,7 @@ def list_chemical_name_map(
     ).all()
     return {
         "data": [ChemicalNameMapResponse.model_validate(row) for row in rows],
-        "total": int(total or 0),
+        "total": total,
         "skip": skip,
         "limit": limit,
     }

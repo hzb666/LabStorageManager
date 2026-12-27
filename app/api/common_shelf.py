@@ -744,7 +744,7 @@ def export_common_shelf(request: Request, db: DBSession, current_user: CurrentUs
             fuzzy=False,
             match_mode=TextMatchMode.CONTAINS,
             skip=0,
-            limit=0,
+            limit=None,
             sort_by="updated_at",
             sort_order="desc",
         ),

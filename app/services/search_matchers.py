@@ -496,11 +496,7 @@ def build_applicant_id_subquery(
 
     if should_use_trigram_fts(raw_term, fuzzy=False):
         phrase = _quote_fts_phrase(raw_term)
-        match_query = " OR ".join([
-            f"full_name:{phrase}",
-            f"full_name_pinyin:{phrase}",
-            f"full_name_pinyin_initials:{phrase}",
-        ])
+        match_query = "{full_name full_name_pinyin full_name_pinyin_initials} : " + phrase
         match_expr = text("users_fts MATCH :users_match_query").bindparams(
             bindparam("users_match_query", match_query, unique=unique_binds)
         )

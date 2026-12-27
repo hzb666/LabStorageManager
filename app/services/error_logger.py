@@ -56,39 +56,29 @@ def get_error_logger() -> logging.Logger:
     return logger
 
 
+_SENSITIVE_KEYWORDS_ALT = "|".join(re.escape(keyword) for keyword in SENSITIVE_KEYWORDS)
+_SENSITIVE_KV_PATTERN = re.compile(
+    rf"(?:^|\s|[\"'])({_SENSITIVE_KEYWORDS_ALT})(?:[=:]\s*)[^\s,}}]+",
+    flags=re.IGNORECASE,
+)
+_SENSITIVE_JSON_PATTERN = re.compile(
+    rf'"({_SENSITIVE_KEYWORDS_ALT})"\s*:\s*"[^"]+"',
+    flags=re.IGNORECASE,
+)
+_JWT_TOKEN_PATTERN = re.compile(
+    r"(eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+)"
+)
+
+
 def sanitize_log_content(content: str) -> str:
     """
     对日志内容进行脱敏处理
 
     移除敏感信息如密码、token、密钥等
     """
-    sanitized = content
-
-    # 替换敏感键值对 - 使用更精确的正则避免误伤
-    for keyword in SENSITIVE_KEYWORDS:
-        # 匹配 key=value 或 key: value，并尽量避免误伤普通单词。
-        pattern = rf"(?:^|\s|[\"'])({keyword})(?:[=:]\s*)[^\s,}}]+"
-        sanitized = re.sub(
-            pattern,
-            r"\1***",
-            sanitized,
-            flags=re.IGNORECASE
-        )
-
-        # 替换JSON中的敏感字段
-        pattern = rf'"{keyword}"\s*:\s*"[^"]+"'
-        sanitized = re.sub(
-            pattern,
-            r'"\1": "***"',
-            sanitized,
-            flags=re.IGNORECASE
-        )
-
-    # 替换明显的Base64编码的token（长字符串）
-    pattern = r"(eyJ[a-zA-Z0-9_-]+\.eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+)"
-    sanitized = re.sub(pattern, "***JWT_TOKEN***", sanitized)
-
-    return sanitized
+    sanitized = _SENSITIVE_KV_PATTERN.sub(r"\1***", content)
+    sanitized = _SENSITIVE_JSON_PATTERN.sub(r'"\1": "***"', sanitized)
+    return _JWT_TOKEN_PATTERN.sub("***JWT_TOKEN***", sanitized)
 
 
 def _convert_log_timestamp_to_display_time(line: str) -> str:
