@@ -248,6 +248,12 @@ def test_ranker_reuses_one_read_connection(completion_database, monkeypatch):
     result = ranker.get_inline_completion(ranker.InlineCompletionRequest(1, ENDPOINT, "all", "et"))
     assert result.completion == "ethanol"
     assert len(connections) == 1
+    assert not connections[0].in_transaction
+    second_result = ranker.get_inline_completion(ranker.InlineCompletionRequest(1, ENDPOINT, "all", "et"))
+    assert second_result.completion == "ethanol"
+    assert len(connections) == 2
+    assert connections[1] is connections[0]
+    completion_db.close_completion_read_connections()
     with pytest.raises(sqlite3.ProgrammingError, match="closed"):
         connections[0].execute("SELECT 1")
 
